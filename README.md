@@ -15,16 +15,17 @@ Built as a single Python file using only the standard library (`tkinter`).
 
 ## Screenshots
 
-<p>
-<br>
-<img width="1920" height="1008" alt="VMS-GUI" src="https://github.com/user-attachments/assets/7888f6ec-66cc-4463-abc9-d1e51873bc5c" /></p>
+| Main Window |
+| :---: |
+| <img width="1920" height="1008" alt="VMS-GUI" src="https://github.com/user-attachments/assets/7888f6ec-66cc-4463-abc9-d1e51873bc5c" /> |
 
-<p>
-<br>
-<img width="779" height="499" alt="VMS-MM" src="https://github.com/user-attachments/assets/642747e9-f89a-472a-8090-7c30c7b51daa" /></p>
+| Migrate Mods |
+| :---: |
+| <img width="779" height="499" alt="VMS-MM" src="https://github.com/user-attachments/assets/642747e9-f89a-472a-8090-7c30c7b51daa" /> |
 
-<p>
-<img width="895" height="536" alt="VMS-SN+RB" src="https://github.com/user-attachments/assets/1358faa0-ec38-47c1-b5b4-6206ffbcb617" /></p>
+| Snapshots & Rollback |
+| :---: |
+| <img width="895" height="536" alt="VMS-SN+RB" src="https://github.com/user-attachments/assets/1358faa0-ec38-47c1-b5b4-6206ffbcb617" /> |
 
 ## Requirements
 
