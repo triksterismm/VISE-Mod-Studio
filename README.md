@@ -1,5 +1,9 @@
 # VISE Mod Studio
 
+<p align="center">
+  <img src="assets/VISE-Mod-Studio-Cover.png" alt="VISE Mod Studio Cover" width="100%" />
+</p>
+
 A lightweight, open-source desktop mod manager for **VISE** (works with **Larp More Better / LMB**, **VODKA**, and other VISE-based runners).
 
 Built as a single Python file using only the standard library (`tkinter`).
