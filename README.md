@@ -36,19 +36,16 @@ Built as a single Python file using only the standard library (`tkinter`).
 ## Requirements
 
 - Windows 10/11
-- Python 3.10+ (standard library only)
+- Python 3.10+ (only if running from source — not needed for `VISE-Mod-Studio-win64.zip`)
 
 ## Quick Start
 
-1. Download **`VISE-Mod-Studio-v1.02.zip`** (or run directly from source) and extract the folder anywhere you like.
-2. Double-click **`vise_mod_studio.pyw`** (or run `pythonw vise_mod_studio.pyw`).
+1. Download **`VISE-Mod-Studio-win64.zip`** from the [latest release](https://github.com/triksterismm/VISE-Mod-Studio/releases/latest) and extract the folder anywhere you like.
+2. Run **`VISE Mod Studio.exe`**.
+   - *Or run from source:* download **`VISE-Mod-Studio-v1.0.2-source.zip`** and double-click **`vise_mod_studio.pyw`** (Python 3.10+, standard library only).
 3. Follow the **First-Time Setup** window to select your LMB or VODKA folder.
 
 > Close the game before enabling, disabling, uninstalling, or restoring mod files.
-
-## Windows `.exe` Status
-
-A standalone Windows executable is ready, and a false-positive review (common on unsigned PyInstaller builds) has been submitted to Microsoft Defender (**Submission ID:** `c03f605e-1647-424c-bd30-192b73641d3e`). It will be attached to the [v1.0.0 release](https://github.com/triksterismm/VISE-Mod-Studio/releases/tag/v1.0.0) once cleared.
 
 ## Building a Standalone `.exe` (Optional)
 

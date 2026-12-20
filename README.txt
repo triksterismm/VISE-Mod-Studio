@@ -38,13 +38,15 @@ Features
 Requirements
 ------------
 - Windows 10/11
-- Python 3.10+ (standard library only)
+- Python 3.10+ (only if running from source; not needed for VISE-Mod-Studio-win64.zip)
 
 Quick Start
 -----------
-1. Download "VISE-Mod-Studio-v1.02.zip" (or run directly from source) and
+1. Download "VISE-Mod-Studio-win64.zip" from the latest GitHub release and
    extract the folder anywhere you like.
-2. Double-click vise_mod_studio.pyw (or run: pythonw vise_mod_studio.pyw).
+2. Run "VISE Mod Studio.exe".
+   (Or run from source: download "VISE-Mod-Studio-v1.0.2-source.zip" and
+   double-click vise_mod_studio.pyw — requires Python 3.10+, stdlib only.)
 3. Follow the First-Time Setup window to select your LMB or VODKA folder.
 
 Note: Close the game before enabling, disabling, uninstalling, or restoring
