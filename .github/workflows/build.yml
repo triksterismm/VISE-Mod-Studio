@@ -15,8 +15,16 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - name: Check out repository (SHA-256 compatible)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          $b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:GH_TOKEN"))
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $b64" fetch --depth=1 origin "${{ github.ref }}"
+          git checkout --force FETCH_HEAD
 
       - name: Set up Python
         uses: actions/setup-python@v5
