@@ -1,0 +1,77 @@
+name: Build Windows Executable
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller
+
+      - name: Verify source syntax
+        run: python -m py_compile vise_mod_studio.pyw
+
+      - name: Build with PyInstaller
+        run: pyinstaller --noconfirm "VISE Mod Studio.spec"
+
+      - name: Package Windows build and compute SHA-256
+        shell: pwsh
+        run: |
+          $outDir = "dist/VISE Mod Studio"
+          $zipName = "VISE-Mod-Studio-win64.zip"
+          Compress-Archive -Path "$outDir/*" -DestinationPath $zipName -Force
+          $exeHash = (Get-FileHash "$outDir/VISE Mod Studio.exe" -Algorithm SHA256).Hash
+          $zipHash = (Get-FileHash $zipName -Algorithm SHA256).Hash
+          @(
+            "EXE SHA-256: $exeHash  VISE Mod Studio.exe",
+            "ZIP SHA-256: $zipHash  $zipName"
+          ) | Set-Content -Path "SHA256SUMS.txt" -Encoding UTF8
+          Get-Content "SHA256SUMS.txt"
+
+      - name: Upload build artifacts
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: VISE-Mod-Studio-win64
+          path: |
+            VISE-Mod-Studio-win64.zip
+            SHA256SUMS.txt
+            dist/VISE Mod Studio/**
+
+      # -----------------------------------------------------------------------
+      # SignPath Foundation integration (enable after your application is approved)
+      # 1. Add repository secret SIGNPATH_API_TOKEN in GitHub Settings -> Secrets.
+      # 2. Replace the org/project/policy slugs below with your SignPath values.
+      # 3. Uncomment the step below to request signing on tagged releases.
+      # -----------------------------------------------------------------------
+      # - name: Submit signing request to SignPath
+      #   if: startsWith(github.ref, 'refs/tags/v')
+      #   uses: signpath/github-action-submit-signing-request@v1
+      #   with:
+      #     api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+      #     organization-id: '<your-signpath-org-id>'
+      #     project-slug: 'vise-mod-studio'
+      #     signing-policy-slug: 'release-signing'
+      #     github-artifact-id: '${{ steps.upload.outputs.artifact-id }}'
+      #     wait-for-completion: true
+      #     output-artifact-directory: 'signed'

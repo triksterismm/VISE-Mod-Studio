@@ -6,12 +6,14 @@ Built as a single Python file using only the standard library (`tkinter`).
 
 ## Features
 
-- **Multi-Runner Support** — Supports both **LMB** (`bin\plugins`, `bin\mods`, `bin\scripts`) and **VODKA** (flat `plugins`, `mods`, `scripts`) layouts.
-- **Mod Installer (`Install Mod…`)** — Auto-sorts `.zip`, `.asi`, `.dll`, and `.luau` files with companion folders/configs, previews paths before extracting, and protects core VISE DLLs.
-- **Misplaced-File Detection** — Highlights `.asi`, `.dll`, and `.luau` files placed in the wrong folder in red and offers a one-click fix.
-- **Backup Trash & Snapshots (`Backups ▾`)** — Reversible uninstalls to `.mod-trash\`, plus one-click **`Mods + Configs`** or **`Full bin\`** snapshots and rollback.
+- **Multi-Runner Support & Quick Switcher (`LMB` | `VODKA`)** — Supports both **LMB** (`bin\plugins`, `bin\mods`, `bin\scripts`) and **VODKA** (flat `plugins`, `mods`, `scripts`) layouts with one-click switching between saved folders.
+- **Mod Version Detection** — Automatically displays mod versions when available (from `vise-bundle.json`, PE `VS_VERSIONINFO` headers, companion update files, `.log` startup lines, `.luau` headers, or `.zip` filenames), plus manual right-click **Set Version…** overrides.
+- **Smart Mod Installer (`Install Mod…`)** — Auto-sorts `.zip`, `.asi`, `.dll`, and `.luau` files, shows **Old → New** update warnings with one-click **`Snapshot & Install`**, protects core VISE DLLs/plugins, and saves install manifests for clean cross-folder uninstalls.
+- **Misplaced- & Duplicate-File Detection** — Highlights `.asi`, `.dll`, and `.luau` files placed in the wrong folder in red (one-click fix), and catches active duplicate mods (versioned names like `Mod-1.3.0.asi` vs `Mod.asi`, copy tags, or identical SHA-256 hashes) with one-click disabling of older copies.
+- **Backup Trash & Snapshots (`Backups ▾`)** — Reversible uninstalls to `.mod-trash\` (preserving manifests), plus one-click **`Mods + Configs`** or **`Full bin\`** snapshots and rollback.
 - **Two-Way Migration (`Migrate Mods…`)** — Moves mods and user configs between **VODKA** and **LMB** with a **`⇄ Swap`** button, skipping conflicting `vise-mnk.asi`, core files, and newer destination files.
-- **Health Check & Keybinds** — Checks for common mod conflicts, missing core files, Kerosene `auto` hotkeys, and auto-discovers keybinding files across installed mods.
+- **Health Check, Keybinds & Export** — Checks for common mod conflicts, missing core files, and Kerosene `auto` hotkeys; auto-discovers keybinding files; and exports your mod list (`Export ▾`) as Markdown, plain text, or JSON.
+- **Keyboard Shortcuts** — `F5` refresh, `Ctrl+F` search, `Delete` uninstall selected, `Enter` open config.
 
 ## Screenshots
 
@@ -34,7 +36,7 @@ Built as a single Python file using only the standard library (`tkinter`).
 
 ## Quick Start
 
-1. Download **`VISE-Mod-Studio-v1.0.0.zip`** and extract the folder anywhere you like.
+1. Download **`VISE-Mod-Studio-v1.02.zip`** (or run directly from source) and extract the folder anywhere you like.
 2. Double-click **`vise_mod_studio.pyw`** (or run `pythonw vise_mod_studio.pyw`).
 3. Follow the **First-Time Setup** window to select your LMB or VODKA folder.
 
@@ -46,12 +48,25 @@ A standalone Windows executable is ready, and a false-positive review (common on
 
 ## Building a Standalone `.exe` (Optional)
 
-To compile a standalone executable with PyInstaller:
+To compile a standalone executable with PyInstaller (uses `version_info.txt` and disables UPX to reduce antivirus false positives):
 
 ```bash
 pip install pyinstaller
-pyinstaller --onefile --noconsole --name "VISE Mod Studio" vise_mod_studio.pyw
+pyinstaller --noconfirm "VISE Mod Studio.spec"
 ```
+
+## Uninstalling
+
+VISE Mod Studio is fully portable and does not modify the Windows Registry or install background services. To uninstall, simply delete the extracted **VISE Mod Studio** folder (and optionally delete `.mod-trash`, `.config-snapshots`, `.mod-manifests`, and `.mod-versions.json` inside your runner folder if you no longer need backups).
+
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- **Authors / Maintainers:** Repository maintainers who commit reviewed changes to `main`.
+- **Reviewers:** All pull requests and changes from external contributors are reviewed by a repository maintainer before merging.
+- **Build & Signing:** Release binaries are intended to be built solely via GitHub Actions from public repository source code (see `.github/workflows/build.yml`).
+- **Privacy:** VISE Mod Studio runs offline locally on the user's machine and does not collect telemetry or transmit personal data. It only opens GitHub release URLs in the user's browser when explicitly clicked.
 
 ## License
 

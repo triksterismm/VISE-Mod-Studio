@@ -1,0 +1,16 @@
+# User-specific local config (do not commit)
+config.json
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Local backup/snapshot folders
+.mod-trash/
+.config-snapshots/
+.mod-manifests/
+.mod-versions.json
+
+# Build output
+build/
+dist/
