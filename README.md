@@ -35,11 +35,11 @@ Built as a single Python file using only the standard library (`tkinter`).
 
 | Migrate Mods |
 | :---: |
-| <img width="779" height="499" alt="VMS-MM" src="https://github.com/user-attachments/assets/642747e9-f89a-472a-8090-7c30c7b51daa" /> |
+| <img width="782" alt="VISE Mod Studio Migrate Mods" src="assets/VMS-Migrate-Mods.png" /> |
 
 | Snapshots & Rollback |
 | :---: |
-| <img width="895" height="536" alt="VMS-SN+RB" src="https://github.com/user-attachments/assets/1358faa0-ec38-47c1-b5b4-6206ffbcb617" /> |
+| <img width="902" alt="VISE Mod Studio Snapshots & Rollback" src="assets/VMS-Snapshots-Rollback.png" /> |
 
 ## Requirements
 
