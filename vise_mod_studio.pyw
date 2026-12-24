@@ -18,7 +18,9 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP_VERSION = "1.02"
+APP_VERSION = "1.03"
+DETAIL_HINT = "Select one or more mods (Ctrl/Shift). Double-click a mod to open its config. Drag mod files onto the window to install."
+GAME_POLL_MS = 4000
 
 if getattr(sys, "frozen", False):
     APP_DIR = Path(sys.executable).resolve().parent
@@ -26,10 +28,16 @@ else:
     APP_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = APP_DIR / "config.json"
 VERSIONS_FILE_NAME = ".mod-versions.json"
+PROFILES_FILE_NAME = ".mod-profiles.json"
 MANIFEST_DIR_NAME = ".mod-manifests"
 
 CORE_PLUGINS = {"vise-luau.asi", "vise-textures.asi", "vise-vfs.asi"}
 PROTECTED_ROOT_DLLS = {"xinput1_4.dll", "vise_core.dll", "vicehook.dll"}
+MOD_EXTS = {".asi", ".dll", ".luau"}
+MOD_FOLDER_NAMES = {"plugins", "mods", "scripts", ".disabled"}
+RUNNER_STATE_DIRS = {".config-snapshots", ".mod-trash", MANIFEST_DIR_NAME}
+ARCHIVE_DOC_EXTS = {"", ".txt", ".md", ".rtf", ".html", ".pdf"}
+ARCHIVE_DOC_RE = re.compile(r"^(?:readme|license|licence|changelog|changes|credits)(?:[._-].*)?$|\.md$", re.IGNORECASE)
 KEROSENE_EXTRA_KEYS = [
     "clean_key",
     "ghost_key",
@@ -61,7 +69,7 @@ CYAN = "#3fc3d1"
 def load_config() -> dict:
     if CONFIG_FILE.is_file():
         try:
-            return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            return json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
         except Exception:
             pass
     return {}
@@ -107,12 +115,29 @@ def get_mod_root(base_dir: Path) -> Path:
     return base_dir
 
 
+def detect_runner_label(folder: str, fallback: str) -> str:
+    """Short switcher label: LMB / VODKA when recognized, otherwise the folder name."""
+    if not folder:
+        return fallback
+    p = Path(folder)
+    if not p.is_dir():
+        return fallback
+    if (p / "larp-launcher.exe").is_file() or (p / "lmb.toml").is_file():
+        return "LMB"
+    if (p / "vodka-launcher.exe").is_file() or (p / "vodka.exe").is_file():
+        return "VODKA"
+    name = p.name
+    if name.lower() in {"release", "bin", "target"} and p.parent.name:
+        name = p.parent.name
+    return name if len(name) <= 14 else name[:13] + "…"
+
+
 def read_lmb_version(lmb_dir: Path) -> str:
-    """Read installed LMB version from bin/version.json (fallback: lmb.toml)."""
+    """Read installed runner version from version.json, lmb.toml, launcher PE metadata, or folder name."""
     vjson = get_mod_root(lmb_dir) / "version.json"
     if vjson.is_file():
         try:
-            data = json.loads(vjson.read_text(encoding="utf-8", errors="replace"))
+            data = json.loads(vjson.read_text(encoding="utf-8-sig", errors="replace"))
             ver = str(data.get("version") or data.get("compat_version") or "").strip()
             if ver:
                 return ver
@@ -121,13 +146,19 @@ def read_lmb_version(lmb_dir: Path) -> str:
     toml_path = lmb_dir / "lmb.toml"
     if toml_path.is_file():
         try:
-            txt = toml_path.read_text(encoding="utf-8", errors="replace")
+            txt = toml_path.read_text(encoding="utf-8-sig", errors="replace")
             m = re.search(r"^\s*last_version\s*=\s*['\"]([^'\"]+)['\"]", txt, re.MULTILINE)
             if m:
                 return m.group(1).strip()
         except Exception:
             pass
-    return ""
+    for exe_name in ("vodka-launcher.exe", "larp-launcher.exe", "vodka.exe", "larp.exe"):
+        exe_path = lmb_dir / exe_name
+        if exe_path.is_file():
+            pe_ver = read_pe_version(exe_path)
+            if pe_ver:
+                return pe_ver
+    return extract_version_from_name(lmb_dir.name)
 
 
 def read_vise_version(lmb_dir: Path) -> str:
@@ -135,7 +166,7 @@ def read_vise_version(lmb_dir: Path) -> str:
     vjson = get_mod_root(lmb_dir) / "vise-bundle.json"
     if vjson.is_file():
         try:
-            data = json.loads(vjson.read_text(encoding="utf-8", errors="replace"))
+            data = json.loads(vjson.read_text(encoding="utf-8-sig", errors="replace"))
             return str(data.get("version") or "").strip()
         except Exception:
             pass
@@ -169,18 +200,111 @@ def normalize_version(raw: str) -> str:
     return s
 
 
+_BUILD_TAG_RE = re.compile(
+    r"[-+.](?:win(?:dows)?(?:32|64)?|x64|x86|amd64|arm64|64bit|32bit|release|final|portable|full|lite|stable|build)$",
+    re.IGNORECASE,
+)
+
+
 def extract_version_from_name(filename: str) -> str:
     """Best-effort version extraction from a zip or mod filename like MyMod-v1.2.3.zip."""
     stem = Path(filename).stem
     # Prefer explicit v-prefixed token first (e.g. -v1.2, -v2)
     m = re.search(r"(?:^|[\s_\-\(\[])[vV](\d+(?:\.\d+){0,3}(?:[-+][0-9A-Za-z.-]+)?)(?:$|[\s_\-\)\]])", stem)
-    if m:
-        return normalize_version(m.group(1))
-    # Fallback: require at least major.minor (avoid matching years like 2026)
-    m = re.search(r"(?:^|[\s_\-\(\[])(\d+\.\d+(?:\.\d+){0,2}(?:[-+][0-9A-Za-z.-]+)?)(?:$|[\s_\-\)\]])", stem)
-    if m:
-        return normalize_version(m.group(1))
-    return ""
+    if not m:
+        # Fallback: require at least major.minor (avoid matching years like 2026)
+        m = re.search(r"(?:^|[\s_\-\(\[])(\d+\.\d+(?:\.\d+){0,2}(?:[-+][0-9A-Za-z.-]+)?)(?:$|[\s_\-\)\]])", stem)
+    if not m:
+        return ""
+    ver = m.group(1)
+    # Packaging tags like "-win64" or "-release" aren't part of the version
+    prev = None
+    while prev != ver:
+        prev = ver
+        ver = _BUILD_TAG_RE.sub("", ver)
+    return normalize_version(ver)
+
+
+def extract_mod_name_from_source(source_name: str) -> str:
+    """Derive a clean display name from an archive, folder, or mod filename."""
+    stem = Path(source_name).stem if Path(source_name).suffix.lower() in {".zip", ".asi", ".dll", ".luau"} else source_name
+    # Strip trailing version / build tags
+    cleaned = re.sub(
+        r"[\s_\-\(\[]*[vV]?\d+(?:\.\d+){0,3}(?:[-+][0-9A-Za-z.-]+)?[\)\]]*$",
+        "",
+        stem,
+    )
+    prev = None
+    while prev != cleaned:
+        prev = cleaned
+        cleaned = _BUILD_TAG_RE.sub("", cleaned)
+    cleaned = re.sub(r"[_\-]+", " ", cleaned).strip(" ._-")
+    return cleaned or stem
+
+
+_BUNDLE_META_NAMES = {
+    "manifest.json", "mod.json", "package.json", "version.json",
+    "version.txt", "readme.md", "readme.txt", "changelog.md",
+}
+
+
+def extract_bundle_metadata(named_texts: list[tuple[str, str]]) -> tuple[str, str]:
+    """Extract (mod_name, version) from metadata/readme files inside a ZIP or dropped folder."""
+    found_name = ""
+    found_ver = ""
+    # Prefer structured JSON/version files over README/CHANGELOG
+    ordered = sorted(
+        named_texts,
+        key=lambda kv: (0 if kv[0].lower().endswith(".json") else (1 if "version" in kv[0].lower() or kv[0].lower().endswith("_update.txt") else 2), kv[0].lower()),
+    )
+    for fname, txt in ordered:
+        nl = fname.lower()
+        if not txt.strip():
+            continue
+        if nl.endswith(".json"):
+            try:
+                data = json.loads(txt)
+                if isinstance(data, dict):
+                    if not found_ver:
+                        v = str(data.get("version") or data.get("mod_version") or "").strip()
+                        if v:
+                            found_ver = normalize_version(v)
+                    if not found_name:
+                        n = str(data.get("display_name") or data.get("name") or data.get("title") or "").strip()
+                        if n and len(n) <= 80:
+                            found_name = n
+            except Exception:
+                pass
+        elif nl.endswith("_update.txt"):
+            if not found_ver:
+                m = re.search(r"^\s*(?:installed|version)\s*=\s*([^\r\n#;]+)", txt, re.MULTILINE | re.IGNORECASE)
+                if m:
+                    found_ver = normalize_version(m.group(1))
+        elif nl == "version.txt":
+            if not found_ver:
+                first = txt.strip().splitlines()[0].strip()
+                if first and re.match(r"^[vV]?\d+\.\d+", first):
+                    found_ver = normalize_version(first)
+        else:
+            # README / CHANGELOG: check first 25 lines for heading & version
+            lines = txt.splitlines()[:25]
+            if not found_name:
+                for line in lines[:5]:
+                    mh = re.match(r"^\s*#\s+(.+?)\s*$", line)
+                    if mh:
+                        title = re.sub(r"\s*[vV]?\d+\.\d+(?:\.\d+)*.*$", "", mh.group(1)).strip(" -—:")
+                        if title and title.lower() not in {"changelog", "readme", "release notes"} and len(title) <= 80:
+                            found_name = title
+                            break
+            if not found_ver:
+                for line in lines:
+                    mv = _STRICT_LOG_VER_RE.search(line)
+                    if mv:
+                        found_ver = normalize_version(mv.group(1))
+                        break
+        if found_name and found_ver:
+            break
+    return found_name, found_ver
 
 
 def _pe_rva_to_offset(sections: list[tuple[int, int, int, int]], rva: int) -> int | None:
@@ -311,15 +435,47 @@ def read_pe_version_bytes(data: bytes) -> str:
     return ""
 
 
-def read_pe_version(path: Path) -> str:
-    """Read PE FileVersion/ProductVersion from a .asi or .dll file on disk."""
+_FILE_CACHE: dict[tuple[str, str], tuple[tuple[int, int], str]] = {}
+
+
+def _cached_file_value(path: Path, kind: str, compute) -> str:
+    """Memoize an expensive per-file value, invalidated when size or mtime changes."""
     try:
-        size = path.stat().st_size
-        if size <= 0 or size > 64 * 1024 * 1024:
-            return ""
+        st = path.stat()
+    except OSError:
+        return ""
+    sig = (st.st_size, st.st_mtime_ns)
+    key = (kind, os.path.normcase(str(path)))
+    hit = _FILE_CACHE.get(key)
+    if hit and hit[0] == sig:
+        return hit[1]
+    value = compute(path, st.st_size)
+    _FILE_CACHE[key] = (sig, value)
+    return value
+
+
+def _compute_pe_version(path: Path, size: int) -> str:
+    if size <= 0 or size > 64 * 1024 * 1024:
+        return ""
+    try:
         return read_pe_version_bytes(path.read_bytes())
     except OSError:
         return ""
+
+
+def read_pe_version(path: Path) -> str:
+    """Read PE FileVersion/ProductVersion from a .asi or .dll file on disk."""
+    return _cached_file_value(path, "pe", _compute_pe_version)
+
+
+def version_sort_key(ver: str) -> tuple:
+    """Natural sort key so v1.10.0 sorts after v1.9.0 and pre-releases sort before releases."""
+    s = (ver or "").strip().lstrip("vV")
+    core, _, pre = s.partition("-")
+    nums = []
+    for part in re.split(r"[.+]", core):
+        nums.append(int(part) if part.isdigit() else -1)
+    return (tuple(nums), 0 if pre else 1, pre.lower())
 
 
 def read_luau_header_version(text: str) -> str:
@@ -338,7 +494,7 @@ def load_mod_versions_cache(runner_dir: Path) -> dict:
     path = runner_dir / VERSIONS_FILE_NAME
     if path.is_file():
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict):
                 return data
         except Exception:
@@ -405,7 +561,7 @@ def detect_mod_version(
 
     for mf in meta_files:
         try:
-            txt = mf.read_text(encoding="utf-8", errors="replace")
+            txt = mf.read_text(encoding="utf-8-sig", errors="replace")
             if mf.suffix.lower() == ".json":
                 data = json.loads(txt)
                 v = str(data.get("version") or data.get("mod_version") or "").strip()
@@ -446,7 +602,7 @@ def detect_mod_version(
     # 4. Luau script header comments
     if ext == ".luau":
         try:
-            with open(main_path, "r", encoding="utf-8", errors="replace") as fh:
+            with open(main_path, "r", encoding="utf-8-sig", errors="replace") as fh:
                 ver = read_luau_header_version(fh.read(4096))
             if ver:
                 return ver, main_path.name
@@ -497,7 +653,7 @@ def load_install_manifest(runner_dir: Path, mod_name: str) -> dict | None:
     if not mp.is_file():
         return None
     try:
-        data = json.loads(mp.read_text(encoding="utf-8"))
+        data = json.loads(mp.read_text(encoding="utf-8-sig"))
         if isinstance(data, dict):
             return data
     except Exception:
@@ -525,7 +681,7 @@ def get_other_manifest_files(runner_dir: Path, exclude_mod_name: str) -> set[Pat
         if mf.name.lower() == ex_file:
             continue
         try:
-            data = json.loads(mf.read_text(encoding="utf-8"))
+            data = json.loads(mf.read_text(encoding="utf-8-sig"))
             for rel in data.get("files", []):
                 claimed.add((runner_dir / rel).resolve())
         except Exception:
@@ -551,6 +707,9 @@ def resolve_manifest_extras(runner_dir: Path, mod_name: str, known_paths: set[Pa
             continue
         if p.name.lower() in PROTECTED_ROOT_DLLS or p.name.lower() in CORE_PLUGINS:
             continue
+        # Sibling mod binaries from the same archive are listed as their own mods
+        if p.suffix.lower() in MOD_EXTS and p.parent.name.lower() in MOD_FOLDER_NAMES:
+            continue
         extras.append(p)
         known_paths.add(rp)
     return extras
@@ -565,13 +724,14 @@ def create_mods_snapshot(lmb_dir: Path, label: str, full_bin: bool = False) -> t
 
     bin_dir = get_mod_root(lmb_dir)
     items = []
+    skip_state = shutil.ignore_patterns(".config-snapshots", ".mod-trash")
 
     def copy_item(src: Path, stored: str):
         if not src.exists():
             return
         dst = bucket / stored
         if src.is_dir():
-            shutil.copytree(str(src), str(dst), dirs_exist_ok=True)
+            shutil.copytree(str(src), str(dst), dirs_exist_ok=True, ignore=skip_state)
             items.append({"stored": stored, "original": str(src), "is_dir": True})
         else:
             shutil.copy2(str(src), str(dst))
@@ -590,6 +750,8 @@ def create_mods_snapshot(lmb_dir: Path, label: str, full_bin: bool = False) -> t
             copy_item(bin_dir / "ViceHook.ini", "ViceHook.ini")
             copy_item(lmb_dir / "lmb.toml", "lmb.toml")
             copy_item(lmb_dir / MANIFEST_DIR_NAME, MANIFEST_DIR_NAME)
+            copy_item(lmb_dir / VERSIONS_FILE_NAME, VERSIONS_FILE_NAME)
+            copy_item(lmb_dir / PROFILES_FILE_NAME, PROFILES_FILE_NAME)
             mode = "Mods + Configs"
     except Exception:
         shutil.rmtree(bucket, ignore_errors=True)
@@ -606,11 +768,33 @@ def create_mods_snapshot(lmb_dir: Path, label: str, full_bin: bool = False) -> t
     return bucket, mode, total_bytes
 
 
+def backup_usage(runner_dir: Path) -> dict:
+    """Count and size of saved snapshots and Backup Trash entries for a runner."""
+    usage = {"snap_count": 0, "snap_bytes": 0, "trash_count": 0, "trash_bytes": 0}
+    for folder, prefix in ((runner_dir / ".config-snapshots", "snap"), (runner_dir / ".mod-trash", "trash")):
+        if not folder.is_dir():
+            continue
+        try:
+            entries = [e for e in folder.iterdir() if e.is_dir() and (e / "_meta.json").is_file()]
+        except OSError:
+            continue
+        for entry in entries:
+            size = None
+            if prefix == "snap":
+                try:
+                    size = json.loads((entry / "_meta.json").read_text(encoding="utf-8-sig")).get("size_bytes")
+                except Exception:
+                    size = None
+            usage[f"{prefix}_count"] += 1
+            usage[f"{prefix}_bytes"] += size if isinstance(size, int) else path_size(entry)
+    return usage
+
+
 def read_game_dir_from_toml(lmb_dir: Path) -> Path | None:
     toml_path = lmb_dir / "lmb.toml"
     if toml_path.is_file():
         try:
-            text = toml_path.read_text(encoding="utf-8", errors="replace")
+            text = toml_path.read_text(encoding="utf-8-sig", errors="replace")
             m = re.search(r"^\s*game_dir\s*=\s*['\"]([^'\"]+)['\"]", text, re.MULTILINE)
             if m:
                 p = Path(m.group(1))
@@ -638,6 +822,17 @@ def find_companions(main_file: Path, base_dir: Path) -> list[Path]:
     except OSError:
         return companions
 
+    def prefixes(name: str, candidates: set[str]) -> bool:
+        return any(name.startswith(s + sep) for s in candidates for sep in (".", "_", "-"))
+
+    # Longer sibling mod names win, so home.asi does not claim home-makeup.ini
+    longer_siblings: set[str] = set()
+    for entry in entries:
+        if entry.suffix.lower() in MOD_EXTS and entry != main_file:
+            sib = entry.stem.lower()
+            if sib not in stems and prefixes(sib, stems):
+                longer_siblings |= {sib, sib.replace("_", "-"), sib.replace("-", "_")}
+
     for entry in entries:
         if entry == main_file or entry.name.startswith("."):
             continue
@@ -647,14 +842,11 @@ def find_companions(main_file: Path, base_dir: Path) -> list[Path]:
             if lname in stems:
                 companions.append(entry)
         else:
-            if entry.suffix.lower() in {".asi", ".dll", ".luau"}:
+            if entry.suffix.lower() in MOD_EXTS:
                 continue
-            matched = (
-                estem in stems
-                or any(lname.startswith(s + ".") for s in stems)
-                or any(lname.startswith(s + "_") for s in stems)
-                or any(lname.startswith(s + "-") for s in stems)
-            )
+            matched = estem in stems or prefixes(lname, stems)
+            if matched and longer_siblings and (estem in longer_siblings or prefixes(lname, longer_siblings)):
+                continue
             if matched:
                 companions.append(entry)
     return sorted(companions, key=lambda p: p.name.lower())
@@ -714,11 +906,23 @@ def scan_mods(lmb_dir: Path) -> list[dict]:
                     ver, ver_src = detect_mod_version(m, vise_ver, versions_cache)
                     m["version"] = ver
                     m["version_source"] = ver_src
+                    ce = versions_cache.get(f.name.lower())
+                    m["display_name"] = str(ce.get("display_name") or "").strip() if isinstance(ce, dict) else ""
+                    m["url"] = str(ce.get("url") or "").strip() if isinstance(ce, dict) else ""
+                    try:
+                        ts = f.stat().st_mtime
+                    except OSError:
+                        ts = 0.0
+                    m["installed_ts"] = ts
+                    m["installed_date"] = datetime.fromtimestamp(ts).strftime("%m-%d-%Y") if ts else "—"
                     mods.append(m)
         if disabled_folder.is_dir():
             for f in sorted(disabled_folder.iterdir(), key=lambda x: x.name.lower()):
                 if f.is_file() and f.suffix.lower() == ext:
-                    comps = find_companions(f, disabled_folder) + find_companions(f, folder)
+                    comps = find_companions(f, disabled_folder)
+                    # Shared config folders belong to the enabled copy when one exists
+                    if not (folder / f.name).is_file():
+                        comps += find_companions(f, folder)
                     known = {f.resolve()} | {c.resolve() for c in comps}
                     manifest_extras = resolve_manifest_extras(lmb_dir, f.name, known)
                     total = path_size(f) + sum(path_size(c) for c in comps) + sum(path_size(e) for e in manifest_extras)
@@ -738,6 +942,15 @@ def scan_mods(lmb_dir: Path) -> list[dict]:
                     ver, ver_src = detect_mod_version(m, vise_ver, versions_cache)
                     m["version"] = ver
                     m["version_source"] = ver_src
+                    ce = versions_cache.get(f.name.lower())
+                    m["display_name"] = str(ce.get("display_name") or "").strip() if isinstance(ce, dict) else ""
+                    m["url"] = str(ce.get("url") or "").strip() if isinstance(ce, dict) else ""
+                    try:
+                        ts = f.stat().st_mtime
+                    except OSError:
+                        ts = 0.0
+                    m["installed_ts"] = ts
+                    m["installed_date"] = datetime.fromtimestamp(ts).strftime("%m-%d-%Y") if ts else "—"
                     mods.append(m)
 
     add_group(bin_dir / "plugins", ".asi", "Plugin (.asi)", bin_dir / "plugins" / ".disabled", CORE_PLUGINS)
@@ -782,8 +995,12 @@ def canonical_mod_key(filename: str) -> tuple[str, str]:
 
 
 def _quick_sha256(path: Path) -> str:
+    return _cached_file_value(path, "sha256", _compute_sha256)
+
+
+def _compute_sha256(path: Path, size: int) -> str:
     try:
-        if path.stat().st_size > 64 * 1024 * 1024:
+        if size > 64 * 1024 * 1024:
             return ""
         h = hashlib.sha256()
         with open(path, "rb") as fh:
@@ -792,6 +1009,20 @@ def _quick_sha256(path: Path) -> str:
         return h.hexdigest()
     except OSError:
         return ""
+
+
+def _order_keep_first(items: list[dict]) -> list[dict]:
+    """Put the copy to keep first: highest version when every copy has one, else newest file."""
+    def mtime(m: dict) -> float:
+        try:
+            return m["main"].stat().st_mtime
+        except OSError:
+            return 0
+
+    vers = {id(m): m.get("version") or extract_version_from_name(m["name"]) for m in items}
+    if all(vers.values()):
+        return sorted(items, key=lambda m: (version_sort_key(vers[id(m)]), mtime(m)), reverse=True)
+    return sorted(items, key=mtime, reverse=True)
 
 
 def scan_duplicate_mods(mods: list[dict]) -> list[dict]:
@@ -813,7 +1044,7 @@ def scan_duplicate_mods(mods: list[dict]) -> list[dict]:
             groups.append({
                 "key": f"{k[1]}{k[0]}",
                 "reason": "Same mod name (versioned or copy)",
-                "mods": sorted(items, key=lambda x: x["main"].stat().st_mtime if x["main"].exists() else 0, reverse=True),
+                "mods": _order_keep_first(items),
             })
 
     # 2. Group by exact SHA-256 among enabled files (catches renamed identical copies)
@@ -831,7 +1062,7 @@ def scan_duplicate_mods(mods: list[dict]) -> list[dict]:
             groups.append({
                 "key": digest[:8],
                 "reason": "Identical file contents (SHA-256)",
-                "mods": sorted(items, key=lambda x: x["main"].stat().st_mtime if x["main"].exists() else 0, reverse=True),
+                "mods": _order_keep_first(items),
             })
 
     return groups
@@ -869,8 +1100,16 @@ def scan_misplaced_files(lmb_dir: Path) -> list[tuple[Path, Path]]:
     return misplaced
 
 
-def run_health_checks(lmb_dir: Path) -> list[dict]:
-    """Run conflict & health checks modeled after vise-manage doctor."""
+def run_health_checks(
+    lmb_dir: Path,
+    mods: list[dict] | None = None,
+    misplaced: list[tuple[Path, Path]] | None = None,
+    duplicates: list[dict] | None = None,
+) -> list[dict]:
+    """Run conflict & health checks modeled after vise-manage doctor.
+
+    Pass already-scanned mods / misplaced / duplicates to skip rescanning the folders.
+    """
     bin_dir = get_mod_root(lmb_dir)
     results: list[dict] = []
 
@@ -904,7 +1143,10 @@ def run_health_checks(lmb_dir: Path) -> list[dict]:
     phone_only = False
     ni_ini = bin_dir / "mods" / "native-input" / "native-input.ini"
     if ni_ini.is_file():
-        txt = ni_ini.read_text(encoding="utf-8", errors="replace")
+        try:
+            txt = ni_ini.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            txt = ""
         phone_only = bool(re.search(r"^\s*PhoneOnly\s*=\s*1\b", txt, re.MULTILINE | re.IGNORECASE))
 
     if native_input_on and vise_mnk_on:
@@ -933,7 +1175,10 @@ def run_health_checks(lmb_dir: Path) -> list[dict]:
     # 5. Kerosene extra hotkeys
     k_ini = bin_dir / "plugins" / "Kerosene" / "settings.ini"
     if (bin_dir / "plugins" / "Kerosene.asi").is_file() and k_ini.is_file():
-        ktxt = k_ini.read_text(encoding="utf-8", errors="replace")
+        try:
+            ktxt = k_ini.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            ktxt = ""
         auto_keys = []
         for k in KEROSENE_EXTRA_KEYS:
             if re.search(rf"^\s*{k}\s*=\s*auto\s*$", ktxt, re.MULTILINE | re.IGNORECASE):
@@ -947,7 +1192,8 @@ def run_health_checks(lmb_dir: Path) -> list[dict]:
             results.append({"level": "OK", "msg": "Kerosene extra hotkeys are set to safe values (none)"})
 
     # 6. Misplaced files
-    misplaced = scan_misplaced_files(lmb_dir)
+    if misplaced is None:
+        misplaced = scan_misplaced_files(lmb_dir)
     if misplaced:
         for src, dst_dir in misplaced:
             results.append({
@@ -958,7 +1204,9 @@ def run_health_checks(lmb_dir: Path) -> list[dict]:
         results.append({"level": "OK", "msg": "No misplaced .asi / .dll / .luau files found"})
 
     # 7. Duplicate enabled mods (versioned copies, browser copies, or identical binaries)
-    dups = scan_duplicate_mods(scan_mods(lmb_dir))
+    if duplicates is None:
+        duplicates = scan_duplicate_mods(mods if mods is not None else scan_mods(lmb_dir))
+    dups = duplicates
     if dups:
         for g in dups:
             names = ", ".join(m["name"] for m in g["mods"])
@@ -972,65 +1220,118 @@ def run_health_checks(lmb_dir: Path) -> list[dict]:
     return results
 
 
-def plan_zip_install(zip_path: Path, lmb_dir: Path) -> list[tuple[str, Path]]:
-    """Compute (archive_member_name, destination_path) pairs for installing a mod zip."""
+def _plan_entries_install(
+    entries: list[tuple[str | Path, list[str]]],
+    lmb_dir: Path,
+    skipped: list[str] | None = None,
+) -> list[tuple[str | Path, Path]]:
+    """Shared layout planner for ZIP archives and dropped folders."""
     bin_dir = get_mod_root(lmb_dir)
-    plan: list[tuple[str, Path]] = []
+    bin_resolved = bin_dir.resolve()
+    plan: list[tuple[str | Path, Path]] = []
+    if not entries:
+        return plan
 
+    # Strip single top-level wrapper folder unless it IS plugins/mods/scripts/bin
+    first_dirs = {parts[0].lower() for _, parts in entries if len(parts) > 1}
+    all_under_one = len(first_dirs) == 1 and all(len(parts) > 1 for _, parts in entries)
+    if all_under_one and next(iter(first_dirs)) not in {"plugins", "mods", "scripts", "bin"}:
+        entries = [(raw, parts[1:]) for raw, parts in entries]
+
+    # If entries start with bin/
+    if all(parts[0].lower() == "bin" and len(parts) > 1 for _, parts in entries):
+        entries = [(raw, parts[1:]) for raw, parts in entries]
+
+    # Detect dominant single binary type for loose companion files
+    top_exts = {Path(parts[-1]).suffix.lower() for _, parts in entries if len(parts) == 1}
+    default_dir = bin_dir / "plugins"
+    if ".dll" in top_exts and ".asi" not in top_exts:
+        default_dir = bin_dir / "mods"
+    elif ".luau" in top_exts and ".asi" not in top_exts and ".dll" not in top_exts:
+        default_dir = bin_dir / "scripts"
+
+    has_mod_payload = any(Path(parts[-1]).suffix.lower() in MOD_EXTS for _, parts in entries)
+
+    # Same-stem companions (e.g. helper.json next to helper.dll) follow their binary's folder
+    stem_dirs: dict[str, Path] = {}
+    for _, parts in entries:
+        if len(parts) != 1:
+            continue
+        binary_ext = Path(parts[-1]).suffix.lower()
+        binary_dir = {".asi": bin_dir / "plugins", ".dll": bin_dir / "mods", ".luau": bin_dir / "scripts"}.get(binary_ext)
+        if binary_dir is not None:
+            stem_dirs.setdefault(Path(parts[-1]).stem.lower(), binary_dir)
+
+    for raw, parts in entries:
+        p0 = parts[0].lower()
+        fname = parts[-1]
+        ext = Path(fname).suffix.lower()
+
+        if len(parts) == 1 and has_mod_payload and ext in ARCHIVE_DOC_EXTS and ARCHIVE_DOC_RE.search(fname):
+            if skipped is not None:
+                skipped.append(fname)
+            continue
+
+        if p0 in {"plugins", "mods", "scripts"} and len(parts) >= 2:
+            dst = bin_dir.joinpath(*parts)
+        elif len(parts) == 1 and ext == ".asi":
+            dst = bin_dir / "plugins" / fname
+        elif len(parts) == 1 and ext == ".dll":
+            dst = bin_dir / "mods" / fname
+        elif len(parts) == 1 and ext == ".luau":
+            dst = bin_dir / "scripts" / fname
+        elif len(parts) == 1 and Path(fname).stem.lower() in stem_dirs:
+            dst = stem_dirs[Path(fname).stem.lower()] / fname
+        else:
+            dst = default_dir.joinpath(*parts)
+
+        try:
+            if not dst.resolve().is_relative_to(bin_resolved):
+                continue
+        except OSError:
+            continue
+        plan.append((raw, dst))
+
+    return plan
+
+
+def plan_zip_install(zip_path: Path, lmb_dir: Path, skipped: list[str] | None = None) -> list[tuple[str, Path]]:
+    """Compute (archive_member_name, destination_path) pairs for installing a mod zip.
+
+    Loose top-level docs (README, LICENSE, *.md) are left out and reported via `skipped`.
+    """
     with zipfile.ZipFile(zip_path, "r") as zf:
         infos = [zi for zi in zf.infolist() if not zi.is_dir()]
         if not infos:
-            return plan
+            return []
 
-        # Split paths safely
-        entries = []
+        entries: list[tuple[str | Path, list[str]]] = []
         for zi in infos:
             norm = zi.filename.replace("\\", "/").lstrip("/")
             parts = [p for p in norm.split("/") if p and p != "."]
-            if not parts or any(p == ".." for p in parts):
+            # ":" would let joinpath jump to another drive (e.g. "C:/Windows/...")
+            if not parts or any(p == ".." or ":" in p for p in parts):
                 continue
             entries.append((zi.filename, parts))
 
-        if not entries:
-            return plan
+    return _plan_entries_install(entries, lmb_dir, skipped)  # type: ignore[return-value]
 
-        # Strip single top-level wrapper folder unless it IS plugins/mods/scripts
-        first_dirs = {parts[0].lower() for _, parts in entries if len(parts) > 1}
-        all_under_one = len(first_dirs) == 1 and all(len(parts) > 1 for _, parts in entries)
-        if all_under_one and next(iter(first_dirs)) not in {"plugins", "mods", "scripts", "bin"}:
-            entries = [(raw, parts[1:]) for raw, parts in entries]
 
-        # If archive starts with bin/
-        if all(parts[0].lower() == "bin" and len(parts) > 1 for _, parts in entries):
-            entries = [(raw, parts[1:]) for raw, parts in entries]
-
-        # Detect dominant single binary type for loose companion files
-        top_exts = {Path(parts[-1]).suffix.lower() for _, parts in entries if len(parts) == 1}
-        default_dir = bin_dir / "plugins"
-        if ".dll" in top_exts and ".asi" not in top_exts:
-            default_dir = bin_dir / "mods"
-        elif ".luau" in top_exts and ".asi" not in top_exts and ".dll" not in top_exts:
-            default_dir = bin_dir / "scripts"
-
-        for raw, parts in entries:
-            p0 = parts[0].lower()
-            fname = parts[-1]
-            ext = Path(fname).suffix.lower()
-
-            if p0 in {"plugins", "mods", "scripts"} and len(parts) >= 2:
-                dst = bin_dir.joinpath(*parts)
-            elif len(parts) == 1 and ext == ".asi":
-                dst = bin_dir / "plugins" / fname
-            elif len(parts) == 1 and ext == ".dll":
-                dst = bin_dir / "mods" / fname
-            elif len(parts) == 1 and ext == ".luau":
-                dst = bin_dir / "scripts" / fname
-            else:
-                dst = default_dir.joinpath(*parts)
-
-            plan.append((raw, dst))
-
-    return plan
+def plan_folder_install(folder_path: Path, lmb_dir: Path, skipped: list[str] | None = None) -> list[tuple[Path, Path]]:
+    """Compute (source_file_path, destination_path) pairs for installing a dropped mod folder."""
+    entries: list[tuple[str | Path, list[str]]] = []
+    prefix = [folder_path.name] if folder_path.name.lower() in {"plugins", "mods", "scripts", "bin"} else []
+    for item in sorted(folder_path.rglob("*"), key=lambda p: str(p).lower()):
+        if not item.is_file():
+            continue
+        try:
+            rel_parts = list(item.relative_to(folder_path).parts)
+        except ValueError:
+            continue
+        if not rel_parts or any(p == ".." or ":" in p for p in rel_parts):
+            continue
+        entries.append((item, prefix + rel_parts))
+    return _plan_entries_install(entries, lmb_dir, skipped)  # type: ignore[return-value]
 
 
 def auto_detect_runner_dir() -> Path:
@@ -1056,6 +1357,245 @@ def open_in_editor(path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Running game detection + Explorer drag & drop (Win32 via ctypes, stdlib only)
+# ---------------------------------------------------------------------------
+
+_WIN32: dict = {}
+
+
+def _win32():
+    """Lazily bind the Win32 functions used for process listing and file drops."""
+    if _WIN32 or os.name != "nt":
+        return _WIN32
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    k32.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    psapi.EnumProcesses.restype = wintypes.BOOL
+    psapi.EnumProcesses.argtypes = (ctypes.POINTER(wintypes.DWORD), wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
+
+    lresult = ctypes.c_ssize_t
+    wndproc = ctypes.WINFUNCTYPE(lresult, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    user32.CallWindowProcW.restype = lresult
+    user32.CallWindowProcW.argtypes = (ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    set_long = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
+    set_long.restype = ctypes.c_void_p
+    set_long.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_void_p)
+    shell32.DragAcceptFiles.argtypes = (wintypes.HWND, wintypes.BOOL)
+    shell32.DragQueryFileW.restype = wintypes.UINT
+    shell32.DragQueryFileW.argtypes = (wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT)
+    shell32.DragFinish.argtypes = (wintypes.HANDLE,)
+
+    _WIN32.update(ctypes=ctypes, wintypes=wintypes, k32=k32, psapi=psapi, user32=user32,
+                  shell32=shell32, wndproc=wndproc, set_long=set_long)
+    return _WIN32
+
+
+def list_running_images() -> list[str]:
+    """Full image paths of running processes this user can query (empty if unavailable)."""
+    w = _win32()
+    if not w:
+        return []
+    ctypes, wintypes = w["ctypes"], w["wintypes"]
+    try:
+        count = 1024
+        while True:
+            pids = (wintypes.DWORD * count)()
+            needed = wintypes.DWORD()
+            if not w["psapi"].EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(needed)):
+                return []
+            if needed.value < ctypes.sizeof(pids):
+                break
+            count *= 2
+        own = os.getpid()
+        buf = ctypes.create_unicode_buffer(32768)
+        images: list[str] = []
+        for pid in pids[: needed.value // ctypes.sizeof(wintypes.DWORD)]:
+            if not pid or pid == own:
+                continue
+            handle = w["k32"].OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                continue
+            try:
+                size = wintypes.DWORD(len(buf))
+                if w["k32"].QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    images.append(buf.value)
+            finally:
+                w["k32"].CloseHandle(handle)
+        return images
+    except Exception:
+        return []
+
+
+def find_running_game_processes(runner_dir: Path) -> list[Path]:
+    """Running executables located inside the runner folder or its game folder."""
+    roots = [runner_dir]
+    game_dir = read_game_dir_from_toml(runner_dir)
+    if game_dir:
+        roots.append(game_dir)
+    prefixes: list[str] = []
+    for r in roots:
+        try:
+            prefixes.append(os.path.normcase(str(r.resolve())).rstrip("\\/") + os.sep)
+        except OSError:
+            pass
+    own_exe = os.path.normcase(sys.executable)
+    hits: list[Path] = []
+    for img in list_running_images():
+        norm = os.path.normcase(img)
+        if norm != own_exe and any(norm.startswith(p) for p in prefixes):
+            hits.append(Path(img))
+    return hits
+
+
+def is_launcher_process(path: Path) -> bool:
+    name = path.name.lower()
+    return "launcher" in name or name.startswith("unins")
+
+
+def enable_file_drop(widget: tk.Misc, callback) -> bool:
+    """Accept files dragged from Explorer onto a Tk window; callback receives a list of paths."""
+    w = _win32()
+    if not w:
+        return False
+    ctypes = w["ctypes"]
+    user32, shell32 = w["user32"], w["shell32"]
+    wm_dropfiles = 0x0233
+    try:
+        hwnd = widget.winfo_id()
+        # Allow drops from a non-elevated Explorer when the app runs as admin
+        change_filter = getattr(user32, "ChangeWindowMessageFilterEx", None)
+        if change_filter:
+            for msg in (wm_dropfiles, 0x004A, 0x0049):
+                change_filter(hwnd, msg, 1, None)
+
+        prev_proc = None
+        pending: list[list[str]] = []
+
+        def proc(h, msg, wparam, lparam):
+            if msg == wm_dropfiles:
+                try:
+                    paths = []
+                    for i in range(shell32.DragQueryFileW(wparam, 0xFFFFFFFF, None, 0)):
+                        length = shell32.DragQueryFileW(wparam, i, None, 0)
+                        buf = ctypes.create_unicode_buffer(length + 1)
+                        shell32.DragQueryFileW(wparam, i, buf, length + 1)
+                        paths.append(buf.value)
+                finally:
+                    shell32.DragFinish(wparam)
+                # Calling any tkinter API here crashes the interpreter (Tcl is mid-dispatch)
+                pending.append(paths)
+                return 0
+            return user32.CallWindowProcW(prev_proc, h, msg, wparam, lparam)
+
+        def pump():
+            while pending:
+                callback(pending.pop(0))
+            widget.after(150, pump)
+
+        new_proc = w["wndproc"](proc)
+        prev_proc = w["set_long"](hwnd, -4, ctypes.cast(new_proc, ctypes.c_void_p))  # GWLP_WNDPROC
+        if not prev_proc:
+            return False
+        widget._file_drop_proc = new_proc  # keep the callback alive
+        shell32.DragAcceptFiles(hwnd, True)
+        widget.after(150, pump)
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Mod profiles (named sets of enabled / disabled mods, stored per runner)
+# ---------------------------------------------------------------------------
+
+def mod_profile_key(m: dict) -> str:
+    return f"{m['base_dir'].name}/{m['name']}".lower()
+
+
+def load_profiles(runner_dir: Path) -> dict:
+    path = runner_dir / PROFILES_FILE_NAME
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                return {k: v for k, v in data.items() if isinstance(v, dict)}
+        except Exception:
+            pass
+    return {}
+
+
+def save_profiles(runner_dir: Path, profiles: dict) -> None:
+    path = runner_dir / PROFILES_FILE_NAME
+    if profiles:
+        path.write_text(json.dumps(profiles, indent=2, sort_keys=True), encoding="utf-8")
+    elif path.is_file():
+        path.unlink()
+
+
+def build_profile(mods: list[dict]) -> dict:
+    states: dict[str, bool] = {}
+    for m in mods:
+        if m.get("misplaced"):
+            continue
+        key = mod_profile_key(m)
+        states[key] = states.get(key, False) or m["status"] == "Enabled"
+    return {"saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "mods": states}
+
+
+def plan_profile_apply(mods: list[dict], profile: dict) -> tuple[list[dict], list[dict], list[str]]:
+    """Return (mods_to_enable, mods_to_disable, missing_keys). Mods not in the profile are left alone."""
+    by_key: dict[str, list[dict]] = {}
+    for m in mods:
+        if not m.get("misplaced"):
+            by_key.setdefault(mod_profile_key(m), []).append(m)
+    enable: list[dict] = []
+    disable: list[dict] = []
+    missing: list[str] = []
+    for key, want_on in sorted(profile.get("mods", {}).items()):
+        copies = by_key.get(key)
+        if not copies:
+            if want_on:
+                missing.append(key)
+            continue
+        is_on = any(c["status"] == "Enabled" for c in copies)
+        if want_on and not is_on:
+            enable.append(copies[0])
+        elif not want_on and is_on:
+            disable.extend(c for c in copies if c["status"] == "Enabled")
+    return enable, disable, missing
+
+
+def move_mod_file(m: dict, enable: bool) -> str:
+    """Move a mod's main file between its folder and .disabled\\; returns an error message or ''."""
+    if m.get("misplaced"):
+        dst_dir, where = m["target_dir"], "in the target folder"
+    elif enable:
+        dst_dir, where = m["base_dir"], "enabled"
+    else:
+        dst_dir, where = m["disabled_dir"], "disabled"
+    dst = dst_dir / m["main"].name
+    # shutil.move silently overwrites on Windows, which would destroy the other copy
+    if dst.exists():
+        return f"{m['name']}: a copy with the same name is already {where} — remove one first"
+    try:
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(m["main"]), str(dst))
+    except Exception as exc:
+        return f"{m['name']}: {exc}"
+    return ""
+
+
+# ---------------------------------------------------------------------------
 # 3-layer binding file discovery + unified parser registry
 # ---------------------------------------------------------------------------
 
@@ -1071,7 +1611,7 @@ def _sniff_has_bindings(path: Path) -> bool:
     try:
         if path.stat().st_size > 512_000:
             return False
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return False
     return bool(BINDING_CONTENT_RE.search(text))
@@ -1153,7 +1693,7 @@ _GENERIC_KEYBIND_RE = re.compile(
 def parse_binding_file(path: Path, kind: str) -> list[dict]:
     """Parse any supported binding file into unified {source, state, key, action} rows."""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return []
 
@@ -1448,13 +1988,15 @@ class TrashDialog(tk.Toplevel):
         frame = tk.Frame(self, bg=PANEL, highlightthickness=1, highlightbackground=EDGE)
         frame.pack(fill="both", expand=True, padx=14, pady=6)
 
-        self.tree = ttk.Treeview(frame, columns=("date", "name", "items"), show="headings", selectmode="browse")
+        self.tree = ttk.Treeview(frame, columns=("date", "name", "items", "size"), show="headings", selectmode="browse")
         self.tree.heading("date", text="Removed At")
         self.tree.heading("name", text="Mod")
         self.tree.heading("items", text="Files")
-        self.tree.column("date", width=155, anchor="w")
-        self.tree.column("name", width=260, anchor="w")
-        self.tree.column("items", width=140, anchor="center")
+        self.tree.heading("size", text="Size")
+        self.tree.column("date", width=145, anchor="w")
+        self.tree.column("name", width=230, anchor="w")
+        self.tree.column("items", width=90, anchor="center")
+        self.tree.column("size", width=90, anchor="e")
         self.tree.pack(fill="both", expand=True)
 
         btns = tk.Frame(self, bg=BG)
@@ -1470,6 +2012,12 @@ class TrashDialog(tk.Toplevel):
             btns, text="Delete Permanently", bg=RED, fg="#ffffff",
             activebackground="#ff7d75", font=("Segoe UI", 9, "bold"),
             relief="flat", padx=12, pady=6, cursor="hand2", command=self.delete_selected
+        ).pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            btns, text="Empty Trash", bg=CAP, fg=RED,
+            activebackground=EDGE, font=("Segoe UI", 9, "bold"),
+            relief="flat", padx=12, pady=6, cursor="hand2", command=self.empty_trash
         ).pack(side="left")
 
         tk.Button(
@@ -1478,11 +2026,34 @@ class TrashDialog(tk.Toplevel):
             relief="flat", padx=12, pady=6, cursor="hand2", command=self.destroy
         ).pack(side="right")
 
+        self.total_lbl = tk.Label(btns, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9))
+        self.total_lbl.pack(side="right", padx=(0, 12))
+
+        self.load_trash()
+
+    def empty_trash(self):
+        if not self.entries:
+            messagebox.showinfo("Backup Trash", "Backup Trash is already empty.", parent=self)
+            return
+        total = sum(self.sizes)
+        if not messagebox.askyesno(
+            "Empty Backup Trash?",
+            f"Permanently delete all {len(self.entries)} removed mod backup(s) ({format_size(total)})?\n"
+            "This cannot be undone.",
+            icon="warning",
+            default="no",
+            parent=self,
+        ):
+            return
+        for entry, _ in self.entries:
+            shutil.rmtree(entry, ignore_errors=True)
         self.load_trash()
 
     def load_trash(self):
         self.tree.delete(*self.tree.get_children())
         self.entries = []
+        self.sizes: list[int] = []
+        self.total_lbl.configure(text="")
         trash_dir = self.parent.lmb_dir / ".mod-trash"
         if not trash_dir.is_dir():
             return
@@ -1491,15 +2062,20 @@ class TrashDialog(tk.Toplevel):
             if not entry.is_dir() or not meta_file.is_file():
                 continue
             try:
-                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                meta = json.loads(meta_file.read_text(encoding="utf-8-sig"))
             except Exception:
                 continue
+            size = path_size(entry)
             self.entries.append((entry, meta))
+            self.sizes.append(size)
             self.tree.insert("", "end", iid=str(len(self.entries) - 1), values=(
                 meta.get("removed_at", ""),
                 meta.get("name", entry.name),
-                f"{len(meta.get('items', []))} item(s)"
+                f"{len(meta.get('items', []))} item(s)",
+                format_size(size),
             ))
+        if self.entries:
+            self.total_lbl.configure(text=f"{len(self.entries)} backup(s) · {format_size(sum(self.sizes))}")
 
     def _selected(self):
         sel = self.tree.selection()
@@ -1513,30 +2089,49 @@ class TrashDialog(tk.Toplevel):
         if not picked:
             return
         entry, meta = picked
+        if not self.parent.confirm_game_closed("Restoring removed mods", parent=self):
+            return
         restored = 0
+        remaining: list[dict] = []
+        errors: list[str] = []
         for rec in meta.get("items", []):
             src = entry / rec["stored"]
             dst = Path(rec["original"])
             if not src.exists():
                 continue
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if dst.exists():
-                if not messagebox.askyesno("Overwrite?", f"{dst} already exists.\nOverwrite it?", parent=self):
-                    continue
-                if dst.is_dir():
-                    shutil.rmtree(dst)
-                else:
-                    dst.unlink()
-            shutil.move(str(src), str(dst))
-            restored += 1
-        if meta.get("manifest") and meta.get("name"):
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists():
+                    if not messagebox.askyesno("Overwrite?", f"{dst} already exists.\nOverwrite it?", parent=self):
+                        remaining.append(rec)
+                        continue
+                    if dst.is_dir():
+                        shutil.rmtree(dst)
+                    else:
+                        dst.unlink()
+                shutil.move(str(src), str(dst))
+                restored += 1
+            except OSError as exc:
+                remaining.append(rec)
+                errors.append(f"{dst.name}: {exc}")
+        if restored and meta.get("manifest") and meta.get("name"):
             manifest_src = entry / meta["manifest"]
             if manifest_src.is_file():
                 mp = _manifest_path(self.parent.lmb_dir, meta["name"])
                 mp.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(manifest_src), str(mp))
-        shutil.rmtree(entry, ignore_errors=True)
-        messagebox.showinfo("Restored", f"Restored {restored} item(s) for {meta.get('name', 'mod')}.", parent=self)
+                meta.pop("manifest", None)
+        if remaining:
+            meta["items"] = remaining
+            (entry / "_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        else:
+            shutil.rmtree(entry, ignore_errors=True)
+        msg = f"Restored {restored} item(s) for {meta.get('name', 'mod')}."
+        if remaining:
+            msg += f"\n\n{len(remaining)} item(s) were kept in Backup Trash."
+        if errors:
+            msg += "\n\nErrors:\n" + "\n".join(f"  • {e}" for e in errors) + "\n\nMake sure the game is closed."
+        messagebox.showinfo("Restored", msg, parent=self)
         self.load_trash()
         self.parent.refresh(check_misplaced=False)
 
@@ -1623,6 +2218,9 @@ class SnapshotsDialog(tk.Toplevel):
             padx=16, pady=8, cursor="hand2", command=self.destroy
         ).pack(side="right")
 
+        self.total_lbl = tk.Label(btns, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9))
+        self.total_lbl.pack(side="right", padx=(0, 12))
+
         self.load_snapshots()
 
     def _snap_root(self) -> Path:
@@ -1631,6 +2229,8 @@ class SnapshotsDialog(tk.Toplevel):
     def load_snapshots(self):
         self.tree.delete(*self.tree.get_children())
         self.entries = []
+        self.total_lbl.configure(text="")
+        total = 0
         sroot = self._snap_root()
         if not sroot.is_dir():
             return
@@ -1639,18 +2239,23 @@ class SnapshotsDialog(tk.Toplevel):
             if not entry.is_dir() or not meta_file.is_file():
                 continue
             try:
-                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                meta = json.loads(meta_file.read_text(encoding="utf-8-sig"))
             except Exception:
                 continue
             self.entries.append((entry, meta))
             mode = meta.get("mode", "Configs")
-            size_txt = format_size(meta.get("size_bytes", path_size(entry)))
+            size = meta.get("size_bytes")
+            if not isinstance(size, int):
+                size = path_size(entry)
+            total += size
             self.tree.insert("", "end", iid=str(len(self.entries) - 1), values=(
                 meta.get("saved_at", ""),
                 meta.get("label", entry.name),
                 mode,
-                size_txt,
+                format_size(size),
             ))
+        if self.entries:
+            self.total_lbl.configure(text=f"{len(self.entries)} snapshot(s) · {format_size(total)}")
 
     def save_snapshot(self):
         label = simpledialog.askstring("Snapshot Label", "Name this snapshot (e.g. 'Before testing mod'):", parent=self)
@@ -1692,7 +2297,10 @@ class SnapshotsDialog(tk.Toplevel):
             parent=self,
         ):
             return
+        if not self.parent.confirm_game_closed("Restoring a snapshot", parent=self):
+            return
         restored = 0
+        snap_root = self._snap_root().resolve()
         try:
             for rec in meta.get("items", []):
                 src = entry / rec["stored"]
@@ -1700,9 +2308,13 @@ class SnapshotsDialog(tk.Toplevel):
                 if not src.exists():
                     continue
                 if rec.get("is_dir") or src.is_dir():
-                    if dst.exists():
-                        shutil.rmtree(dst)
-                    shutil.copytree(str(src), str(dst))
+                    if snap_root.is_relative_to(dst.resolve()):
+                        # Flat runner: wiping dst would delete the snapshot being restored
+                        shutil.copytree(str(src), str(dst), dirs_exist_ok=True)
+                    else:
+                        if dst.exists():
+                            shutil.rmtree(dst)
+                        shutil.copytree(str(src), str(dst))
                 else:
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(str(src), str(dst))
@@ -1924,6 +2536,8 @@ class MigrateDialog(tk.Toplevel):
             parent=self,
         ):
             return
+        if not self.parent.confirm_game_closed("Migrating mods", Path(self.dst_var.get().strip()), parent=self):
+            return
         copied, errors = 0, []
         for s, d, _ in self.plan:
             try:
@@ -1937,7 +2551,7 @@ class MigrateDialog(tk.Toplevel):
             k_ini = get_mod_root(Path(self.dst_var.get())) / "plugins" / "Kerosene" / "settings.ini"
             if k_ini.is_file():
                 try:
-                    ktxt = k_ini.read_text(encoding="utf-8", errors="replace")
+                    ktxt = k_ini.read_text(encoding="utf-8-sig", errors="replace")
                     for k in KEROSENE_EXTRA_KEYS:
                         ktxt = re.sub(rf"(?im)^(\s*{k}\s*=\s*)auto\s*$", r"\1none", ktxt)
                     k_ini.write_text(ktxt, encoding="utf-8")
@@ -1987,8 +2601,8 @@ class SetupDialog(tk.Toplevel):
 
         tk.Label(
             self,
-            text="Pick your active runner folder (LMB, VODKA, or another VISE runner). "
-                 "The other two are optional — you can change them anytime.",
+            text="Pick your main runner folder (LMB, VODKA, or another VISE runner). "
+                 "A second runner is optional and adds a one-click switch in the header.",
             bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w", wraplength=640, justify="left"
         ).pack(fill="x", padx=18, pady=(0, 12))
 
@@ -1996,8 +2610,8 @@ class SetupDialog(tk.Toplevel):
         form.pack(fill="x", padx=18)
 
         rows = [
-            ("Runner Folder *", self.runner_var, "Select active LMB / VODKA / VISE folder"),
-            ("VODKA Folder", self.vodka_var, "Select VODKA folder (optional, for migration)"),
+            ("Main Runner *", self.runner_var, "Select your main LMB / VODKA / VISE runner folder"),
+            ("Second Runner", self.vodka_var, "Select a second runner folder, e.g. VODKA (optional)"),
             ("Game Folder", self.game_var, "Select game folder (optional; auto-read from lmb.toml)"),
         ]
         for i, (lbl, var, title) in enumerate(rows):
@@ -2104,12 +2718,18 @@ class InstallConfirmDialog(tk.Toplevel):
         rows: list[tuple[str, str, str]],
         updates: list[str],
         warnings: list[str],
+        detected_name: str = "",
+        detected_version: str = "",
+        detected_url: str = "",
     ):
         super().__init__(parent)
         self.result: str = "cancel"  # "cancel" | "install" | "snapshot_install"
+        self.mod_name: str = detected_name
+        self.mod_version: str = detected_version
+        self.mod_url: str = detected_url
         self.title(f"Install {source_name}")
-        self.geometry("760x460")
-        self.minsize(620, 360)
+        self.geometry("760x530")
+        self.minsize(620, 410)
         self.configure(bg=BG)
         self.transient(parent)
         self.grab_set()
@@ -2118,10 +2738,37 @@ class InstallConfirmDialog(tk.Toplevel):
 
         header = tk.Label(
             self,
-            text=f"Install '{source_name}' — {len(rows)} file(s)",
+            text=f"Install '{source_name}' — {sum(1 for r in rows if not r[0].startswith('Skip'))} file(s)",
             bg=BG, fg=FG, font=("Segoe UI Semibold", 11), anchor="w",
         )
         header.pack(fill="x", padx=16, pady=(12, 6))
+
+        meta_bar = tk.Frame(self, bg=BG)
+        meta_bar.pack(fill="x", padx=16, pady=(0, 6))
+        tk.Label(meta_bar, text="Mod Name:", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
+        self._name_var = tk.StringVar(value=detected_name)
+        tk.Entry(
+            meta_bar, textvariable=self._name_var, width=28,
+            bg=PANEL, fg=FG, insertbackground=FG, relief="flat",
+            highlightthickness=1, highlightbackground=EDGE, font=("Segoe UI", 9),
+        ).pack(side="left", padx=(6, 16), ipady=3)
+        tk.Label(meta_bar, text="Version:", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
+        self._ver_var = tk.StringVar(value=detected_version)
+        tk.Entry(
+            meta_bar, textvariable=self._ver_var, width=16,
+            bg=PANEL, fg=FG, insertbackground=FG, relief="flat",
+            highlightthickness=1, highlightbackground=EDGE, font=("Consolas", 9),
+        ).pack(side="left", padx=(6, 0), ipady=3)
+
+        url_bar = tk.Frame(self, bg=BG)
+        url_bar.pack(fill="x", padx=16, pady=(0, 8))
+        tk.Label(url_bar, text="Mod Page / URL (optional):", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
+        self._url_var = tk.StringVar(value=detected_url)
+        tk.Entry(
+            url_bar, textvariable=self._url_var,
+            bg=PANEL, fg=FG, insertbackground=FG, relief="flat",
+            highlightthickness=1, highlightbackground=EDGE, font=("Segoe UI", 9),
+        ).pack(side="left", fill="x", expand=True, padx=(6, 0), ipady=3)
 
         if updates:
             upd_box = tk.Frame(self, bg="#382c18", highlightthickness=1, highlightbackground=AMBER)
@@ -2156,13 +2803,19 @@ class InstallConfirmDialog(tk.Toplevel):
         tree.tag_configure("new", foreground=GREEN)
         tree.tag_configure("overwrite", foreground=AMBER)
         tree.tag_configure("protected", foreground=RED)
+        tree.tag_configure("skip", foreground=MUTED)
         sb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=sb.set)
         tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
         for status, src_txt, dst_txt in rows:
-            tag = "protected" if "Protected" in status or "Core" in status else ("overwrite" if status in ("Overwrite", "Update", "Duplicate") else "new")
+            if status.startswith("Skip"):
+                tag = "skip"
+            elif "Protected" in status or "Core" in status:
+                tag = "protected"
+            else:
+                tag = "overwrite" if status in ("Overwrite", "Update", "Duplicate") else "new"
             tree.insert("", "end", tags=(tag,), values=(status, src_txt, dst_txt))
 
         btns = tk.Frame(self, bg=BG)
@@ -2196,6 +2849,9 @@ class InstallConfirmDialog(tk.Toplevel):
         self.wait_window(self)
 
     def _finish(self, res: str):
+        self.mod_name = self._name_var.get().strip()
+        self.mod_version = normalize_version(self._ver_var.get().strip())
+        self.mod_url = self._url_var.get().strip()
         self.result = res
         self.destroy()
 
@@ -2217,7 +2873,7 @@ class ModManagerApp(tk.Tk):
             self.lmb_dir = auto_detect_runner_dir()
         self.title(f"VISE Mod Studio v{APP_VERSION}")
         self.geometry(self.cfg.get("geometry", "1120x660"))
-        self.minsize(880, 500)
+        self.minsize(960, 520)
         self.configure(bg=BG)
         ico_base = Path(getattr(sys, "_MEIPASS", APP_DIR))
         ico_path = ico_base / "vise_mod_studio.ico"
@@ -2233,10 +2889,12 @@ class ModManagerApp(tk.Tk):
         self.duplicates: list[dict] = []
         self.duplicate_paths: set[Path] = set()
         self.filter_var = tk.StringVar(value="All")
+        self.hide_core: bool = bool(self.cfg.get("hide_core", False))
         self.search_var = tk.StringVar()
         self.use_trash_var = tk.BooleanVar(value=bool(self.cfg.get("use_trash", True)))
         self.sort_col: str | None = None
         self.sort_asc: bool = True
+        self.active_profile: str = ""
         self.search_var.trace_add("write", lambda *_: self.apply_filter())
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -2244,6 +2902,9 @@ class ModManagerApp(tk.Tk):
         self._build_ui()
         self._bind_shortcuts()
         self.refresh()
+        self.update_idletasks()
+        enable_file_drop(self, self._on_files_dropped)
+        self.after(500, self._poll_game_status)
         if self.cfg.get("zoomed", False):
             self.state("zoomed")
         if not self.cfg.get("setup_done"):
@@ -2270,7 +2931,273 @@ class ModManagerApp(tk.Tk):
         self.bind("<Control-f>", self._focus_search)
         self.bind("<Control-F>", self._focus_search)
         self.bind("<Delete>", self._on_delete_key)
+        self.bind_all("<Escape>", self._on_escape_key)
         self.tree.bind("<Return>", lambda _e: self.open_config())
+        for cls in ("Entry", "TEntry"):
+            self.bind_class(cls, "<Button-3>", self._show_entry_context_menu)
+            self.bind_class(cls, "<Control-a>", self._entry_select_all)
+            self.bind_class(cls, "<Control-A>", self._entry_select_all)
+            self.bind_class(cls, "<Control-c>", lambda e: (e.widget.event_generate("<<Copy>>"), "break")[1])
+            self.bind_class(cls, "<Control-C>", lambda e: (e.widget.event_generate("<<Copy>>"), "break")[1])
+            self.bind_class(cls, "<Control-v>", lambda e: (e.widget.event_generate("<<Paste>>"), "break")[1])
+            self.bind_class(cls, "<Control-V>", lambda e: (e.widget.event_generate("<<Paste>>"), "break")[1])
+            self.bind_class(cls, "<Control-x>", lambda e: (e.widget.event_generate("<<Cut>>"), "break")[1])
+            self.bind_class(cls, "<Control-X>", lambda e: (e.widget.event_generate("<<Cut>>"), "break")[1])
+
+    @staticmethod
+    def _entry_select_all(event):
+        w = event.widget
+        try:
+            w.selection_range(0, "end")
+            w.icursor("end")
+        except Exception:
+            pass
+        return "break"
+
+    def _show_entry_context_menu(self, event):
+        w = event.widget
+        try:
+            w.focus_set()
+        except Exception:
+            pass
+        try:
+            has_sel = bool(w.selection_present())
+        except Exception:
+            has_sel = False
+        try:
+            has_clip = bool(self.clipboard_get())
+        except Exception:
+            has_clip = False
+        try:
+            st = str(w.cget("state"))
+            editable = st not in ("disabled", "readonly")
+        except Exception:
+            editable = True
+
+        menu = tk.Menu(
+            w, tearoff=0, bg=PANEL, fg=FG,
+            activebackground=ACCENT, activeforeground="#0b1020",
+            disabledforeground=MUTED,
+        )
+        menu.add_command(
+            label="Cut",
+            state="normal" if (has_sel and editable) else "disabled",
+            command=lambda: w.event_generate("<<Cut>>"),
+        )
+        menu.add_command(
+            label="Copy",
+            state="normal" if has_sel else "disabled",
+            command=lambda: w.event_generate("<<Copy>>"),
+        )
+        menu.add_command(
+            label="Paste",
+            state="normal" if (has_clip and editable) else "disabled",
+            command=lambda: w.event_generate("<<Paste>>"),
+        )
+        menu.add_separator()
+        menu.add_command(
+            label="Select All",
+            command=lambda: (w.selection_range(0, "end"), w.icursor("end")),
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    # ----- Game-running guard -----
+
+    def confirm_game_closed(self, action: str, runner_dir: Path | None = None, parent: tk.Misc | None = None) -> bool:
+        """Warn before touching mod files while the game is running; launchers alone don't block."""
+        running = [p for p in find_running_game_processes(runner_dir or self.lmb_dir) if not is_launcher_process(p)]
+        if not running:
+            return True
+        names = ", ".join(sorted({p.name for p in running}, key=str.lower))
+        return messagebox.askyesno(
+            "Game Is Running",
+            f"{names} is running.\n\n"
+            f"{action} while the game is open can fail on locked files or leave mods half-installed.\n\n"
+            "Close the game first (recommended), or continue anyway?",
+            icon="warning",
+            default="no",
+            parent=parent or self,
+        )
+
+    def _poll_game_status(self):
+        try:
+            running = find_running_game_processes(self.lmb_dir)
+        except Exception:
+            running = []
+        games = sorted({p.name for p in running if not is_launcher_process(p)}, key=str.lower)
+        launchers = sorted({p.name for p in running if is_launcher_process(p)}, key=str.lower)
+        if games:
+            self.game_status_lbl.configure(text=f"●  Game running ({', '.join(games)})", fg=RED)
+            self.game_status_lbl.pack(side="left", padx=(0, 10), before=self.path_label)
+        elif launchers:
+            self.game_status_lbl.configure(text=f"●  Launcher open ({', '.join(launchers)})", fg=AMBER)
+            self.game_status_lbl.pack(side="left", padx=(0, 10), before=self.path_label)
+        else:
+            self.game_status_lbl.pack_forget()
+        self.after(GAME_POLL_MS, self._poll_game_status)
+
+    # ----- Drag & drop install -----
+
+    def _on_files_dropped(self, paths: list[str]):
+        if self.grab_current() is not None:
+            return  # a modal dialog is open
+        if paths:
+            self.install_mod_paths(paths)
+
+    # ----- Backups menu -----
+
+    def _rebuild_backups_menu(self):
+        menu = self.backups_menu
+        menu.delete(0, "end")
+        u = backup_usage(self.lmb_dir)
+        menu.add_command(
+            label=f"Snapshots & Rollback  ({u['snap_count']} · {format_size(u['snap_bytes'])})",
+            command=lambda: SnapshotsDialog(self),
+        )
+        menu.add_command(
+            label=f"Backup Trash  ({u['trash_count']} · {format_size(u['trash_bytes'])})",
+            command=lambda: TrashDialog(self),
+        )
+        menu.add_separator()
+        menu.add_command(
+            label=f"Total backup storage: {format_size(u['snap_bytes'] + u['trash_bytes'])}",
+            state="disabled",
+        )
+
+    # ----- Mod profiles -----
+
+    def _rebuild_profiles_menu(self):
+        menu = self.profiles_menu
+        menu.delete(0, "end")
+        menu.add_command(label="Save Current Setup as Profile…", command=self.save_profile)
+        profiles = load_profiles(self.lmb_dir)
+        if not profiles:
+            menu.add_separator()
+            menu.add_command(label="No profiles saved yet", state="disabled")
+            return
+        menu.add_separator()
+        names = sorted(profiles, key=str.lower)
+        for name in names:
+            mark = "✓  " if name == self.active_profile else "     "
+            menu.add_command(label=f"{mark}{name}", command=lambda n=name: self.apply_profile(n))
+        menu.add_separator()
+        update_sub = tk.Menu(menu, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT, activeforeground="#0b1020")
+        delete_sub = tk.Menu(menu, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT, activeforeground="#0b1020")
+        for name in names:
+            update_sub.add_command(label=name, command=lambda n=name: self.save_profile(n))
+            delete_sub.add_command(label=name, command=lambda n=name: self.delete_profile(n))
+        menu.add_cascade(label="Update Profile from Current Setup", menu=update_sub)
+        menu.add_cascade(label="Delete Profile", menu=delete_sub)
+
+    def _detect_active_profile(self) -> str:
+        for name, prof in sorted(load_profiles(self.lmb_dir).items(), key=lambda kv: kv[0].lower()):
+            enable, disable, _ = plan_profile_apply(self.all_mods, prof)
+            if prof.get("mods") and not enable and not disable:
+                return name
+        return ""
+
+    def save_profile(self, name: str | None = None):
+        profiles = load_profiles(self.lmb_dir)
+        if name is None:
+            name = simpledialog.askstring(
+                "Save Profile",
+                "Name this profile (e.g. 'Roleplay', 'Racing', 'Vanilla+'):",
+                parent=self,
+            )
+            if not name or not name.strip():
+                return
+            name = name.strip()
+            if name in profiles and not messagebox.askyesno(
+                "Overwrite Profile?", f"A profile named '{name}' already exists.\nReplace it with the current setup?", parent=self
+            ):
+                return
+        prof = build_profile(self.all_mods)
+        profiles[name] = prof
+        try:
+            save_profiles(self.lmb_dir, profiles)
+        except OSError as exc:
+            messagebox.showerror("Save Failed", f"Could not save profile:\n{exc}", parent=self)
+            return
+        on = sum(1 for v in prof["mods"].values() if v)
+        self.active_profile = name
+        self.apply_filter()
+        self.detail_label.configure(text=f"Saved profile '{name}' ({on} enabled / {len(prof['mods']) - on} disabled).")
+
+    def apply_profile(self, name: str):
+        prof = load_profiles(self.lmb_dir).get(name)
+        if not prof:
+            return
+        enable, disable, missing = plan_profile_apply(self.all_mods, prof)
+        if not enable and not disable:
+            msg = f"Your current setup already matches '{name}'."
+            if missing:
+                msg += "\n\nNot installed anymore:\n" + "\n".join(f"  • {k}" for k in missing[:15])
+            messagebox.showinfo("Profile Already Active", msg, parent=self)
+            return
+
+        def listing(items: list[dict]) -> str:
+            lines = [f"  • {m['name']}" for m in items[:12]]
+            if len(items) > 12:
+                lines.append(f"  … and {len(items) - 12} more")
+            return "\n".join(lines)
+
+        parts = [f"Switch to profile '{name}'?"]
+        if enable:
+            parts.append(f"Enable {len(enable)}:\n{listing(enable)}")
+        if disable:
+            parts.append(f"Disable {len(disable)}:\n{listing(disable)}")
+        if missing:
+            parts.append(f"Skipped (not installed anymore): {len(missing)}")
+        if any(m["core"] for m in disable):
+            parts.append("WARNING: This disables core VISE plugin(s)!")
+        if not messagebox.askyesno("Apply Profile", "\n\n".join(parts), parent=self):
+            return
+        if not self.confirm_game_closed("Switching profiles"):
+            return
+        errors = [e for m in disable if (e := move_mod_file(m, enable=False))]
+        errors += [e for m in enable if (e := move_mod_file(m, enable=True))]
+        self.refresh(check_misplaced=False)
+        if errors:
+            messagebox.showerror(
+                "Profile Partly Applied",
+                "Some mods could not be moved:\n\n" + "\n".join(errors) + "\n\nMake sure the game is closed.",
+                parent=self,
+            )
+        else:
+            self.detail_label.configure(text=f"Applied profile '{name}': enabled {len(enable)}, disabled {len(disable)}.")
+
+    def delete_profile(self, name: str):
+        profiles = load_profiles(self.lmb_dir)
+        if name not in profiles:
+            return
+        if not messagebox.askyesno("Delete Profile?", f"Delete profile '{name}'?\n(Your mods are not touched.)", parent=self):
+            return
+        profiles.pop(name, None)
+        try:
+            save_profiles(self.lmb_dir, profiles)
+        except OSError as exc:
+            messagebox.showerror("Delete Failed", f"Could not update profiles:\n{exc}", parent=self)
+            return
+        if self.active_profile == name:
+            self.active_profile = ""
+            self.apply_filter()
+
+    def _on_escape_key(self, event):
+        try:
+            top = event.widget.winfo_toplevel()
+        except Exception:
+            return None  # Tcl-only widgets such as an open combobox dropdown
+        if top is self or not isinstance(top, tk.Toplevel):
+            return None
+        if isinstance(top, InstallConfirmDialog):
+            top._finish("cancel")
+        else:
+            top.destroy()
+        return "break"
 
     def _focus_search(self, _event=None):
         self.search_entry.focus_set()
@@ -2315,6 +3242,10 @@ class ModManagerApp(tk.Tk):
         # Header
         top = tk.Frame(self, bg=BG)
         top.pack(fill="x", padx=18, pady=(14, 8))
+
+        # Packed first so narrow windows clip the folder path instead of the action buttons
+        btn_row = tk.Frame(top, bg=BG)
+        btn_row.pack(side="right", anchor="center")
 
         title_col = tk.Frame(top, bg=BG)
         title_col.pack(side="left", fill="x", expand=True)
@@ -2366,21 +3297,21 @@ class ModManagerApp(tk.Tk):
         )
         self.vodka_switch_btn.pack(side="left")
 
+        # Before the path label so a long folder path can't push it out of view
+        tk.Button(
+            path_row, text="Setup / Folders…", bg=CARD, fg=ACCENT, activebackground=CAP,
+            activeforeground=FG, relief="flat", bd=0, highlightthickness=0,
+            font=("Segoe UI", 8, "bold"), padx=7, pady=2, cursor="hand2",
+            command=lambda: SetupDialog(self)
+        ).pack(side="left", padx=(0, 10))
+
         self.path_label = tk.Label(
             path_row, text=str(self.lmb_dir), bg=BG, fg=MUTED,
             font=("Consolas", 9), anchor="w"
         )
         self.path_label.pack(side="left")
 
-        tk.Button(
-            path_row, text="Setup / Folders…", bg=CARD, fg=ACCENT, activebackground=CAP,
-            activeforeground=FG, relief="flat", bd=0, highlightthickness=0,
-            font=("Segoe UI", 8, "bold"), padx=7, pady=2, cursor="hand2",
-            command=lambda: SetupDialog(self)
-        ).pack(side="left", padx=(8, 0))
-
-        btn_row = tk.Frame(top, bg=BG)
-        btn_row.pack(side="right", anchor="center")
+        self.game_status_lbl = tk.Label(path_row, text="", bg=BG, font=("Segoe UI", 8, "bold"))
 
         tk.Button(
             btn_row, text="Install Mod…", bg=ACCENT, fg="#0b1020", activebackground=ACCENT,
@@ -2388,16 +3319,11 @@ class ModManagerApp(tk.Tk):
             padx=12, pady=6, cursor="hand2", command=self.install_mod
         ).pack(side="right", fill="y", padx=(8, 0))
 
-        launch_btn = tk.Menubutton(
-            btn_row, text="Launch ▾", bg=GREEN, fg="#0b1410", activebackground="#5ed49a", activeforeground="#0b1410",
+        tk.Button(
+            btn_row, text="Start Launcher", bg=GREEN, fg="#0b1410", activebackground="#5ed49a", activeforeground="#0b1410",
             relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9, "bold"),
-            padx=12, pady=6, cursor="hand2"
-        )
-        launch_menu = tk.Menu(launch_btn, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT, activeforeground="#0b1020")
-        launch_menu.add_command(label="Launch Game (--play)", command=lambda: self.launch_lmb(play=True))
-        launch_menu.add_command(label="Open Launcher", command=lambda: self.launch_lmb(play=False))
-        launch_btn.configure(menu=launch_menu)
-        launch_btn.pack(side="right", fill="y", padx=(8, 0))
+            padx=12, pady=6, cursor="hand2", command=self.launch_runner
+        ).pack(side="right", fill="y", padx=(8, 0))
 
         tk.Button(
             btn_row, text="Keybinds", bg=CAP, fg=FG, activebackground=EDGE,
@@ -2410,11 +3336,24 @@ class ModManagerApp(tk.Tk):
             relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9),
             padx=10, pady=6, cursor="hand2"
         )
-        backups_menu = tk.Menu(backups_btn, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT, activeforeground="#0b1020")
-        backups_menu.add_command(label="Snapshots & Rollback", command=lambda: SnapshotsDialog(self))
-        backups_menu.add_command(label="Backup Trash (Restore Removed)", command=lambda: TrashDialog(self))
-        backups_btn.configure(menu=backups_menu)
+        self.backups_menu = tk.Menu(
+            backups_btn, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT, activeforeground="#0b1020",
+            disabledforeground=MUTED, postcommand=self._rebuild_backups_menu,
+        )
+        backups_btn.configure(menu=self.backups_menu)
         backups_btn.pack(side="right", fill="y", padx=(8, 0))
+
+        profiles_btn = tk.Menubutton(
+            btn_row, text="Profiles ▾", bg=CAP, fg=FG, activebackground=EDGE, activeforeground=FG,
+            relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9),
+            padx=10, pady=6, cursor="hand2"
+        )
+        self.profiles_menu = tk.Menu(
+            profiles_btn, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT, activeforeground="#0b1020",
+            disabledforeground=MUTED, postcommand=self._rebuild_profiles_menu,
+        )
+        profiles_btn.configure(menu=self.profiles_menu)
+        profiles_btn.pack(side="right", fill="y", padx=(8, 0))
 
         tk.Button(
             btn_row, text="Migrate Mods…", bg=CAP, fg=FG, activebackground=EDGE,
@@ -2435,6 +3374,13 @@ class ModManagerApp(tk.Tk):
             )
             btn.pack(side="left", padx=(0, 6))
             self.filter_btns[label] = btn
+
+        self.hide_core_btn = tk.Button(
+            bar, text="Hide Core", relief="flat", font=("Segoe UI", 9, "bold"),
+            padx=10, pady=4, cursor="hand2",
+            command=self.toggle_hide_core
+        )
+        self.hide_core_btn.pack(side="left", padx=(4, 6))
 
         export_btn = tk.Menubutton(
             bar, text="Export ▾", bg=CAP, fg=FG, activebackground=EDGE, activeforeground=FG,
@@ -2468,20 +3414,20 @@ class ModManagerApp(tk.Tk):
         list_frame = tk.Frame(self, bg=PANEL, highlightthickness=1, highlightbackground=EDGE)
         list_frame.pack(fill="both", expand=True, padx=18, pady=(0, 10))
 
-        cols = ("status", "name", "kind", "version", "size", "extras")
+        cols = ("status", "name", "kind", "version", "installed", "extras")
         self.tree = ttk.Treeview(list_frame, columns=cols, show="headings", selectmode="extended")
         self.tree.heading("status", text="Status", command=lambda: self.toggle_sort("status"))
         self.tree.heading("name", text="Mod File", command=lambda: self.toggle_sort("name"))
         self.tree.heading("kind", text="Type", command=lambda: self.toggle_sort("kind"))
         self.tree.heading("version", text="Version", command=lambda: self.toggle_sort("version"))
-        self.tree.heading("size", text="Size", command=lambda: self.toggle_sort("size"))
+        self.tree.heading("installed", text="Installed", command=lambda: self.toggle_sort("installed"))
         self.tree.heading("extras", text="Companion Files / Hint")
         self.tree.column("status", width=102, anchor="center")
-        self.tree.column("name", width=230, anchor="w")
+        self.tree.column("name", width=250, anchor="w")
         self.tree.column("kind", width=116, anchor="center")
         self.tree.column("version", width=110, anchor="center")
-        self.tree.column("size", width=90, anchor="e")
-        self.tree.column("extras", width=330, anchor="w")
+        self.tree.column("installed", width=96, anchor="center")
+        self.tree.column("extras", width=310, anchor="w")
 
         self.tree.tag_configure("enabled", foreground=FG)
         self.tree.tag_configure("disabled", foreground=AMBER)
@@ -2500,7 +3446,7 @@ class ModManagerApp(tk.Tk):
 
         # Detail line
         self.detail_label = tk.Label(
-            self, text="Select one or more mods (Ctrl/Shift). Double-click a mod to open its config.",
+            self, text=DETAIL_HINT,
             bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w", justify="left"
         )
         self.detail_label.pack(fill="x", padx=18, pady=(0, 8))
@@ -2558,10 +3504,19 @@ class ModManagerApp(tk.Tk):
         self._refresh_version_badge()
         self._refresh_filter_styles()
 
+    def runner_label(self, slot: str | None = None) -> str:
+        """Display name for a runner slot ('lmb' or 'vodka'), based on what is in its folder."""
+        slot = slot or self.active_runner
+        if slot == "vodka":
+            return detect_runner_label(self.saved_vodka_dir, "VODKA")
+        return detect_runner_label(self.saved_lmb_dir or str(self.lmb_dir), "LMB")
+
     def _refresh_runner_ui(self):
         self.path_label.configure(text=str(self.lmb_dir))
         has_lmb = bool(self.saved_lmb_dir and Path(self.saved_lmb_dir).is_dir())
         has_vodka = bool(self.saved_vodka_dir and Path(self.saved_vodka_dir).is_dir())
+        self.lmb_switch_btn.configure(text=self.runner_label("lmb"))
+        self.vodka_switch_btn.configure(text=self.runner_label("vodka"))
         if self.active_runner == "vodka":
             self.lmb_switch_btn.configure(bg=CARD, fg=MUTED if has_lmb else EDGE, activebackground=CAP)
             self.vodka_switch_btn.configure(bg=ACCENT, fg="#0b1020", activebackground=ACCENT)
@@ -2572,13 +3527,16 @@ class ModManagerApp(tk.Tk):
     def switch_runner(self, target: str):
         if target == "vodka":
             if not self.saved_vodka_dir or not Path(self.saved_vodka_dir).is_dir():
-                messagebox.showinfo("VODKA Folder Not Set", "Set your VODKA folder in 'Setup / Folders…' first.")
+                messagebox.showinfo(
+                    "Second Runner Not Set",
+                    "Set your second runner folder (e.g. VODKA) in 'Setup / Folders…' first.",
+                )
                 return
             self.active_runner = "vodka"
             self.lmb_dir = Path(self.saved_vodka_dir)
         else:
             if not self.saved_lmb_dir or not Path(self.saved_lmb_dir).is_dir():
-                messagebox.showinfo("LMB Folder Not Set", "Set your LMB folder in 'Setup / Folders…' first.")
+                messagebox.showinfo("Main Runner Not Set", "Set your main runner folder in 'Setup / Folders…' first.")
                 return
             self.active_runner = "lmb"
             self.lmb_dir = Path(self.saved_lmb_dir)
@@ -2590,19 +3548,19 @@ class ModManagerApp(tk.Tk):
     def _refresh_version_badge(self):
         ver = read_lmb_version(self.lmb_dir)
         if ver:
-            self.version_label.configure(text=ver)
+            self.version_label.configure(text=f"{self.runner_label()} {normalize_version(ver)}")
             self.version_label.pack(side="left", padx=(10, 0), pady=(3, 0))
         else:
             self.version_label.pack_forget()
         vver = read_vise_version(self.lmb_dir)
         if vver:
-            self.vise_version_btn.configure(text=f"VISE {vver}")
+            self.vise_version_btn.configure(text=f"VISE {normalize_version(vver)}")
             self.vise_version_btn.pack(side="left", padx=(6, 0), pady=(3, 0))
         else:
             self.vise_version_btn.pack_forget()
 
     def _refresh_health_badge(self):
-        checks = run_health_checks(self.lmb_dir)
+        checks = run_health_checks(self.lmb_dir, self.all_mods, self.misplaced, self.duplicates)
         errs = sum(1 for c in checks if c["level"] == "ERR")
         warns = sum(1 for c in checks if c["level"] == "WARN")
         if errs:
@@ -2627,29 +3585,80 @@ class ModManagerApp(tk.Tk):
                 btn.configure(bg=PANEL, fg=FG, activebackground=CAP)
             if label == "Misplaced":
                 btn.configure(text=f"Misplaced ({mis_count})" if mis_count else "Misplaced")
+        core_count = sum(1 for m in self.all_mods if m.get("core") and not m.get("misplaced"))
+        if self.hide_core:
+            self.hide_core_btn.configure(
+                text=f"Core Hidden ({core_count})" if core_count else "Core Hidden",
+                bg=CYAN, fg="#0b1020", activebackground=CYAN,
+            )
+        else:
+            self.hide_core_btn.configure(
+                text="Hide Core",
+                bg=PANEL, fg=MUTED, activebackground=CAP,
+            )
+
+    def toggle_hide_core(self):
+        self.hide_core = not self.hide_core
+        self.cfg["hide_core"] = self.hide_core
+        save_config(self.cfg)
+        self._refresh_filter_styles()
+        self.apply_filter()
 
     def set_filter(self, val: str):
         self.filter_var.set(val)
         self._refresh_filter_styles()
         self.apply_filter()
 
-    def launch_lmb(self, play: bool = True):
-        lmb_exe = self.lmb_dir / "larp-launcher.exe"
-        vodka_exe = self.lmb_dir / "vodka.exe"
-        if lmb_exe.is_file():
-            cmd = [str(lmb_exe), "--play"] if play else [str(lmb_exe)]
-        elif vodka_exe.is_file():
-            cmd = [str(vodka_exe)]
-        else:
+    @staticmethod
+    def find_runner_launcher(runner_dir: Path) -> Path | None:
+        """Locate the launcher executable for LMB, VODKA, or any other VISE runner."""
+        for known in ("larp-launcher.exe", "vodka-launcher.exe"):
+            cand = runner_dir / known
+            if cand.is_file():
+                return cand
+        try:
+            exes = sorted(
+                (p for p in runner_dir.iterdir() if p.is_file() and p.suffix.lower() == ".exe"),
+                key=lambda p: p.name.lower(),
+            )
+        except OSError:
+            return None
+        skip_prefixes = ("unins", "uninstall", "vc_redist", "crash")
+        usable = [
+            p for p in exes
+            if not p.name.lower().startswith(skip_prefixes)
+            and p.name.lower() != "vise mod studio.exe"
+        ]
+        # Prefer any *launcher*.exe for custom/other VISE runners
+        for p in usable:
+            if "launcher" in p.name.lower():
+                return p
+        for fallback in ("vodka.exe", "larp.exe"):
+            for p in usable:
+                if p.name.lower() == fallback:
+                    return p
+        return usable[0] if len(usable) == 1 else None
+
+    def launch_runner(self):
+        launcher = self.find_runner_launcher(self.lmb_dir)
+        if not launcher:
             messagebox.showerror(
-                "Not found",
-                f"Could not find larp-launcher.exe or vodka.exe in:\n{self.lmb_dir}",
+                "Launcher Not Found",
+                f"Could not find a launcher executable in:\n{self.lmb_dir}",
+            )
+            return
+        target = os.path.normcase(str(launcher.resolve()))
+        if any(os.path.normcase(img) == target for img in list_running_images()):
+            messagebox.showinfo(
+                "Launcher Already Running",
+                f"{launcher.name} is already running.\nCheck your taskbar for its window.",
             )
             return
         try:
-            subprocess.Popen(cmd, cwd=str(self.lmb_dir))
+            subprocess.Popen([str(launcher)], cwd=str(self.lmb_dir))
+            self.detail_label.configure(text=f"Started {launcher.name}")
         except Exception as exc:
-            messagebox.showerror("Launch failed", f"Could not start {' '.join(cmd)}:\n{exc}")
+            messagebox.showerror("Launch Failed", f"Could not start {launcher.name}:\n{exc}")
 
     def install_mod(self):
         paths = filedialog.askopenfilenames(
@@ -2722,19 +3731,39 @@ class ModManagerApp(tk.Tk):
             return fv
         return zip_ver
 
-    def _record_installed_version(self, mod_name: str, version: str, source: str):
-        if not version:
+    @staticmethod
+    def _drop_stale_disabled_copy(dst: Path):
+        """Remove a same-named .disabled copy replaced by a fresh install (otherwise it can never be re-enabled)."""
+        if dst.suffix.lower() not in MOD_EXTS or dst.parent.name.lower() == ".disabled":
+            return
+        stale = dst.parent / ".disabled" / dst.name
+        try:
+            if stale.is_file():
+                stale.unlink()
+        except OSError:
+            pass
+
+    def _record_installed_version(self, mod_name: str, version: str, source: str, display_name: str = "", url: str = ""):
+        if not version and not display_name and not url:
             return
         cache = load_mod_versions_cache(self.lmb_dir)
         key = mod_name.lower()
-        # Never overwrite a user's manual override
-        existing = cache.get(key)
-        if isinstance(existing, dict) and existing.get("source") == "manual":
-            return
-        cache[key] = {"version": normalize_version(version), "source": source}
+        existing = cache.get(key) if isinstance(cache.get(key), dict) else {}
+        entry = dict(existing)
+        # Never overwrite a user's manual version override unless this is also manual
+        if version and (existing.get("source") != "manual" or source == "manual"):
+            entry["version"] = normalize_version(version)
+            entry["source"] = source
+        if display_name:
+            entry["display_name"] = display_name.strip()
+        if url:
+            entry["url"] = url.strip()
+        cache[key] = entry
         save_mod_versions_cache(self.lmb_dir, cache)
 
     def install_mod_paths(self, paths: list[str]):
+        if not self.confirm_game_closed("Installing mods"):
+            return
         bin_dir = get_mod_root(self.lmb_dir)
         installed: list[str] = []
         skipped: list[str] = []
@@ -2742,9 +3771,127 @@ class ModManagerApp(tk.Tk):
         for raw_path in paths:
             src = Path(raw_path)
             ext = src.suffix.lower()
-            if ext == ".zip":
+            if src.is_dir():
+                doc_skips: list[str] = []
                 try:
-                    plan = plan_zip_install(src, self.lmb_dir)
+                    plan = plan_folder_install(src, self.lmb_dir, doc_skips)
+                except Exception as exc:
+                    skipped.append(f"{src.name}: {exc}")
+                    continue
+                if not plan:
+                    skipped.append(f"{src.name}: empty folder")
+                    continue
+
+                folder_ver = extract_version_from_name(src.name)
+                meta_texts: list[tuple[str, str]] = []
+                for item in src.rglob("*"):
+                    if item.is_file() and (item.name.lower() in _BUNDLE_META_NAMES or item.name.lower().endswith("_update.txt")):
+                        try:
+                            if item.stat().st_size <= 256 * 1024:
+                                meta_texts.append((item.name, item.read_text(encoding="utf-8-sig", errors="replace")))
+                        except OSError:
+                            pass
+                bundle_name, bundle_ver = extract_bundle_metadata(meta_texts)
+                folder_ver = folder_ver or bundle_ver
+                detected_name = bundle_name or extract_mod_name_from_source(src.name)
+                rows: list[tuple[str, str, str]] = []
+                updates: list[str] = []
+                warnings: list[str] = []
+                rel_written: list[str] = []
+                mod_entries: list[tuple[str, str]] = []
+
+                for src_file, dst in plan:
+                    dl = dst.name.lower()
+                    rel_src = str(src_file.relative_to(src))
+                    rel_dst = str(dst.relative_to(self.lmb_dir))
+                    if dl in PROTECTED_ROOT_DLLS and dst.exists():
+                        rows.append(("Protected", rel_src, rel_dst))
+                        warnings.append(f"Protected core file '{dst.name}' will be kept (not overwritten).")
+                        continue
+                    is_mod_bin = dst.suffix.lower() in {".asi", ".dll", ".luau"}
+                    if is_mod_bin:
+                        if dl in CORE_PLUGINS and dst.exists():
+                            warnings.append(f"Folder contains core VISE plugin '{dst.name}' — overwriting may break VISE.")
+                        old_path, old_ver = self._find_existing_mod_info(dst)
+                        try:
+                            member_bytes = src_file.read_bytes() if src_file.stat().st_size <= 64 * 1024 * 1024 else None
+                        except OSError:
+                            member_bytes = None
+                        new_ver = self._detect_incoming_version(dst.name, member_bytes, folder_ver)
+                        if old_path:
+                            is_diff_name = old_path.name.lower() != dst.name.lower()
+                            old_is_enabled = old_path.parent.name.lower() != ".disabled"
+                            if is_diff_name and old_is_enabled:
+                                ver_part = f" ({old_ver or 'installed'} → {new_ver})" if new_ver else ""
+                                updates.append(f"{dst.name} duplicates active '{old_path.name}'{ver_part}")
+                                rows.append(("Duplicate", rel_src, rel_dst))
+                            elif old_ver and new_ver and old_ver != new_ver:
+                                updates.append(f"{dst.name}: {old_ver} → {new_ver}")
+                                rows.append(("Update", rel_src, rel_dst))
+                            elif old_ver and new_ver:
+                                updates.append(f"{dst.name}: reinstall {old_ver}")
+                                rows.append(("Overwrite", rel_src, rel_dst))
+                            elif new_ver:
+                                updates.append(f"{dst.name}: installed → {new_ver}")
+                                rows.append(("Update", rel_src, rel_dst))
+                            else:
+                                updates.append(f"{dst.name}: replaces existing file")
+                                rows.append(("Overwrite", rel_src, rel_dst))
+                        elif dl in CORE_PLUGINS:
+                            rows.append(("Core Plugin", rel_src, rel_dst))
+                        else:
+                            rows.append(("New", rel_src, rel_dst))
+                        mod_entries.append((dst.name, new_ver))
+                    else:
+                        status_lbl = "Overwrite" if dst.exists() else "New"
+                        rows.append((status_lbl, rel_src, rel_dst))
+                for doc in doc_skips:
+                    rows.append(("Skip (doc)", doc, "—"))
+
+                detected_ver = next((mv for _, mv in mod_entries if mv), folder_ver)
+                dlg = InstallConfirmDialog(
+                    self, f"{src.name}/", rows, updates, warnings,
+                    detected_name=detected_name, detected_version=detected_ver,
+                )
+                if dlg.result == "cancel":
+                    continue
+                chosen_name = getattr(dlg, "mod_name", detected_name)
+                chosen_ver = getattr(dlg, "mod_version", detected_ver)
+                chosen_url = getattr(dlg, "mod_url", "")
+                if dlg.result == "snapshot_install":
+                    try:
+                        create_mods_snapshot(self.lmb_dir, f"Before {src.name}", full_bin=False)
+                    except Exception as exc:
+                        messagebox.showerror("Snapshot Failed", f"Snapshot failed; install cancelled.\n\n{exc}", parent=self)
+                        continue
+
+                for src_file, dst in plan:
+                    if dst.name.lower() in PROTECTED_ROOT_DLLS and dst.exists():
+                        skipped.append(f"{dst.name} (protected core file kept)")
+                        continue
+                    try:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(str(src_file), str(dst))
+                    except OSError as exc:
+                        skipped.append(f"{dst.name}: {exc} (is the game running?)")
+                        continue
+                    self._drop_stale_disabled_copy(dst)
+                    rel_str = str(dst.relative_to(self.lmb_dir))
+                    installed.append(rel_str)
+                    rel_written.append(rel_str)
+
+                for mname, mver in mod_entries:
+                    if mname.lower() in PROTECTED_ROOT_DLLS or mname.lower() in CORE_PLUGINS:
+                        continue
+                    final_ver = chosen_ver if chosen_ver and chosen_ver != detected_ver else (mver or chosen_ver)
+                    ver_src = "manual" if (chosen_ver and chosen_ver != detected_ver) else ("folder name" if final_ver == folder_ver else "folder")
+                    save_install_manifest(self.lmb_dir, mname, rel_written, source_archive=src.name, version=final_ver)
+                    self._record_installed_version(mname, final_ver, ver_src, display_name=chosen_name, url=chosen_url)
+
+            elif ext == ".zip":
+                doc_skips: list[str] = []
+                try:
+                    plan = plan_zip_install(src, self.lmb_dir, doc_skips)
                 except Exception as exc:
                     skipped.append(f"{src.name}: {exc}")
                     continue
@@ -2760,6 +3907,20 @@ class ModManagerApp(tk.Tk):
                 mod_entries: list[tuple[str, str]] = []  # (mod_name, detected_ver)
 
                 with zipfile.ZipFile(src, "r") as zf:
+                    meta_texts = []
+                    for zi in zf.infolist():
+                        if zi.is_dir() or zi.file_size > 256 * 1024:
+                            continue
+                        bname = Path(zi.filename).name
+                        if bname.lower() in _BUNDLE_META_NAMES or bname.lower().endswith("_update.txt"):
+                            try:
+                                meta_texts.append((bname, zf.read(zi.filename).decode("utf-8-sig", errors="replace")))
+                            except Exception:
+                                pass
+                    bundle_name, bundle_ver = extract_bundle_metadata(meta_texts)
+                    zip_ver = zip_ver or bundle_ver
+                    detected_name = bundle_name or extract_mod_name_from_source(src.name)
+
                     for name, dst in plan:
                         dl = dst.name.lower()
                         rel_dst = str(dst.relative_to(self.lmb_dir))
@@ -2804,10 +3965,19 @@ class ModManagerApp(tk.Tk):
                         else:
                             status_lbl = "Overwrite" if dst.exists() else "New"
                             rows.append((status_lbl, name, rel_dst))
+                    for doc in doc_skips:
+                        rows.append(("Skip (doc)", doc, "—"))
 
-                    dlg = InstallConfirmDialog(self, src.name, rows, updates, warnings)
+                    detected_ver = next((mv for _, mv in mod_entries if mv), zip_ver)
+                    dlg = InstallConfirmDialog(
+                        self, src.name, rows, updates, warnings,
+                        detected_name=detected_name, detected_version=detected_ver,
+                    )
                     if dlg.result == "cancel":
                         continue
+                    chosen_name = getattr(dlg, "mod_name", detected_name)
+                    chosen_ver = getattr(dlg, "mod_version", detected_ver)
+                    chosen_url = getattr(dlg, "mod_url", "")
                     if dlg.result == "snapshot_install":
                         try:
                             create_mods_snapshot(self.lmb_dir, f"Before {src.stem}", full_bin=False)
@@ -2819,9 +3989,14 @@ class ModManagerApp(tk.Tk):
                         if dst.name.lower() in PROTECTED_ROOT_DLLS and dst.exists():
                             skipped.append(f"{dst.name} (protected core file kept)")
                             continue
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        with zf.open(name) as zin, open(dst, "wb") as zout:
-                            shutil.copyfileobj(zin, zout)
+                        try:
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            with zf.open(name) as zin, open(dst, "wb") as zout:
+                                shutil.copyfileobj(zin, zout)
+                        except OSError as exc:
+                            skipped.append(f"{dst.name}: {exc} (is the game running?)")
+                            continue
+                        self._drop_stale_disabled_copy(dst)
                         rel_str = str(dst.relative_to(self.lmb_dir))
                         installed.append(rel_str)
                         rel_written.append(rel_str)
@@ -2830,9 +4005,10 @@ class ModManagerApp(tk.Tk):
                 for mname, mver in mod_entries:
                     if mname.lower() in PROTECTED_ROOT_DLLS or mname.lower() in CORE_PLUGINS:
                         continue
-                    save_install_manifest(self.lmb_dir, mname, rel_written, source_archive=src.name, version=mver)
-                    if mver:
-                        self._record_installed_version(mname, mver, "zip filename" if mver == zip_ver else "archive")
+                    final_ver = chosen_ver if chosen_ver and chosen_ver != detected_ver else (mver or chosen_ver)
+                    ver_src = "manual" if (chosen_ver and chosen_ver != detected_ver) else ("zip filename" if final_ver == zip_ver else "archive")
+                    save_install_manifest(self.lmb_dir, mname, rel_written, source_archive=src.name, version=final_ver)
+                    self._record_installed_version(mname, final_ver, ver_src, display_name=chosen_name, url=chosen_url)
 
             elif ext in {".asi", ".dll", ".luau"}:
                 dl = src.name.lower()
@@ -2871,12 +4047,29 @@ class ModManagerApp(tk.Tk):
                     else:
                         updates.append(f"{src.name}: replaces existing file")
 
+                dlg_shown = False
+                chosen_name = ""
+                chosen_ver = new_ver
                 if updates or warnings:
                     is_dup_loose = bool(old_path and old_path.name.lower() != dst.name.lower() and old_path.parent.name.lower() != ".disabled")
                     action_lbl = "Duplicate" if is_dup_loose else ("Update" if old_path and new_ver and old_ver != new_ver else ("Overwrite" if old_path else "Core Plugin"))
-                    dlg = InstallConfirmDialog(self, src.name, [(action_lbl, src.name, rel_dst)], updates, warnings)
+                    cache = load_mod_versions_cache(self.lmb_dir)
+                    old_entry = cache.get(old_path.name.lower()) if old_path else None
+                    detected_name = (
+                        str(old_entry.get("display_name") or "").strip()
+                        if isinstance(old_entry, dict)
+                        else ""
+                    ) or extract_mod_name_from_source(src.name)
+                    dlg = InstallConfirmDialog(
+                        self, src.name, [(action_lbl, src.name, rel_dst)], updates, warnings,
+                        detected_name=detected_name, detected_version=new_ver,
+                    )
+                    dlg_shown = True
                     if dlg.result == "cancel":
                         continue
+                    chosen_name = getattr(dlg, "mod_name", detected_name)
+                    chosen_ver = getattr(dlg, "mod_version", new_ver)
+                    chosen_url = getattr(dlg, "mod_url", "")
                     if dlg.result == "snapshot_install":
                         try:
                             create_mods_snapshot(self.lmb_dir, f"Before {src.stem}", full_bin=False)
@@ -2884,13 +4077,23 @@ class ModManagerApp(tk.Tk):
                             messagebox.showerror("Snapshot Failed", f"Snapshot failed; install cancelled.\n\n{exc}", parent=self)
                             continue
 
-                dst_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(src), str(dst))
+                try:
+                    dst_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(str(src), str(dst))
+                except OSError as exc:
+                    skipped.append(f"{src.name}: {exc} (is the game running?)")
+                    continue
+                self._drop_stale_disabled_copy(dst)
                 installed.append(rel_dst)
                 if dl not in CORE_PLUGINS and dl not in PROTECTED_ROOT_DLLS:
-                    save_install_manifest(self.lmb_dir, src.name, [rel_dst], source_archive=src.name, version=new_ver)
-                    if new_ver and not (raw_bytes and ext in {".asi", ".dll"} and read_pe_version_bytes(raw_bytes)):
-                        self._record_installed_version(src.name, new_ver, "filename")
+                    edited_ver = bool(dlg_shown and chosen_ver and chosen_ver != new_ver)
+                    final_ver = chosen_ver if edited_ver else new_ver
+                    save_install_manifest(self.lmb_dir, src.name, [rel_dst], source_archive=src.name, version=final_ver)
+                    if dlg_shown:
+                        ver_src = "manual" if edited_ver else "filename"
+                        self._record_installed_version(src.name, final_ver, ver_src, display_name=chosen_name, url=chosen_url)
+                    elif final_ver and not (raw_bytes and ext in {".asi", ".dll"} and read_pe_version_bytes(raw_bytes)):
+                        self._record_installed_version(src.name, final_ver, "filename")
             else:
                 skipped.append(f"{src.name}: unsupported extension")
 
@@ -2931,6 +4134,9 @@ class ModManagerApp(tk.Tk):
             for g in self.duplicates
             for m in g["mods"]
         }
+        for m in self.all_mods:
+            m["is_dup"] = not m.get("misplaced") and m["main"].resolve() in self.duplicate_paths
+        self.active_profile = self._detect_active_profile()
         self._refresh_version_badge()
         self._refresh_filter_styles()
         self._refresh_health_badge()
@@ -2954,7 +4160,7 @@ class ModManagerApp(tk.Tk):
                 except OSError:
                     dt = "?"
                 ver_s = f", {m['version']}" if m.get("version") else ""
-                keep_note = " [newest — keep]" if idx == 0 else " [older — disable]"
+                keep_note = " [keep]" if idx == 0 else " [older — disable]"
                 mods_desc.append(f"      - {m['name']} ({format_size(m['size'])}{ver_s}, {dt}){keep_note}")
                 if idx > 0:
                     to_disable.append(m)
@@ -2967,6 +4173,8 @@ class ModManagerApp(tk.Tk):
             icon="warning",
             parent=self,
         ):
+            return
+        if not self.confirm_game_closed("Disabling duplicate mods"):
             return
         moved, errors = 0, []
         for m in to_disable:
@@ -3005,6 +4213,8 @@ class ModManagerApp(tk.Tk):
             if self.duplicates:
                 self.after(100, self.warn_duplicate_mods)
             return
+        if not self.confirm_game_closed("Moving misplaced files"):
+            return
         moved, errors = 0, []
         for src, dst_dir in self.misplaced:
             try:
@@ -3031,6 +4241,8 @@ class ModManagerApp(tk.Tk):
         items = []
         for m in self.all_mods:
             is_mis = bool(m.get("misplaced"))
+            if self.hide_core and m.get("core") and not is_mis:
+                continue
             if f == "Misplaced" and not is_mis:
                 continue
             if f == "Disabled" and m["status"] != "Disabled":
@@ -3041,7 +4253,7 @@ class ModManagerApp(tk.Tk):
                 continue
             if f == "Scripts (.luau)" and (is_mis or m["kind"] != "Script (.luau)"):
                 continue
-            if q and q not in m["name"].lower() and q not in m.get("version", "").lower() and not any(q in c.name.lower() for c in m["companions"]):
+            if q and q not in m["name"].lower() and q not in m.get("display_name", "").lower() and q not in m.get("version", "").lower() and not any(q in c.name.lower() for c in m["companions"]):
                 continue
             items.append(m)
 
@@ -3059,17 +4271,23 @@ class ModManagerApp(tk.Tk):
                 reverse=not self.sort_asc,
             )
         elif self.sort_col == "version":
-            items.sort(
-                key=lambda m: (0 if m.get("version") else 1, m.get("version", "").lower(), m["name"].lower()),
+            with_ver = [m for m in items if m.get("version")]
+            without_ver = [m for m in items if not m.get("version")]
+            with_ver.sort(
+                key=lambda m: (version_sort_key(m["version"]), m["name"].lower()),
                 reverse=not self.sort_asc,
             )
-        elif self.sort_col == "size":
-            items.sort(key=lambda m: m["size"], reverse=not self.sort_asc)
+            without_ver.sort(key=lambda m: m["name"].lower())
+            items = with_ver + without_ver
+        elif self.sort_col == "installed":
+            items.sort(key=lambda m: m.get("installed_ts", 0.0), reverse=not self.sort_asc)
         self.visible_mods = items
         self.tree.delete(*self.tree.get_children())
         for idx, m in enumerate(items):
             ver_txt = m.get("version") or "—"
-            is_dup = (not m.get("misplaced")) and m["main"].resolve() in self.duplicate_paths
+            is_dup = m.get("is_dup", False)
+            dname = m.get("display_name", "")
+            name_txt = f"{dname}  ({m['name']})" if dname and dname.lower() != m["stem"].lower() else m["name"]
             if m.get("misplaced"):
                 status_text, extras, tag = "Misplaced", m.get("target_hint", "Wrong folder"), "misplaced"
             else:
@@ -3083,7 +4301,7 @@ class ModManagerApp(tk.Tk):
                     extras = "DUPLICATE — " + extras if extras != "—" else "DUPLICATE active mod"
                 tag = "duplicate" if is_dup else ("core" if m["core"] else ("enabled" if m["status"] == "Enabled" else "disabled"))
             self.tree.insert("", "end", iid=str(idx), tags=(tag,), values=(
-                status_text, m["name"], m["kind"], ver_txt, format_size(m["size"]), extras
+                status_text, name_txt, m["kind"], ver_txt, m.get("installed_date") or "—", extras
             ))
 
         enabled_count = sum(1 for m in self.all_mods if m["status"] == "Enabled")
@@ -3091,6 +4309,8 @@ class ModManagerApp(tk.Tk):
         mis_count = len(self.misplaced)
         dup_count = len(self.duplicates)
         summary_parts = [f"{enabled_count} enabled", f"{disabled_count} disabled"]
+        if self.active_profile:
+            summary_parts.insert(0, f"Profile: {self.active_profile}")
         if dup_count:
             summary_parts.append(f"{dup_count} duplicate")
         if mis_count:
@@ -3111,7 +4331,7 @@ class ModManagerApp(tk.Tk):
     def update_detail(self):
         selected = self._selected_mods()
         if not selected:
-            self.detail_label.configure(text="Select one or more mods (Ctrl/Shift). Double-click a mod to open its config.")
+            self.detail_label.configure(text=DETAIL_HINT)
             self.toggle_btn.configure(text="Disable Selected", bg=AMBER, fg="#1a1200")
             self.config_btn.configure(state="disabled")
             return
@@ -3151,25 +4371,9 @@ class ModManagerApp(tk.Tk):
                 f"You selected core VISE plugin(s): {names}\nDisabling them may break other mods.\n\nContinue?",
             ):
                 return
-        errors = []
-        for m in selected:
-            try:
-                if m.get("misplaced"):
-                    dst_dir = m["target_dir"]
-                    dst_dir.mkdir(parents=True, exist_ok=True)
-                    dst = dst_dir / m["main"].name
-                    if dst.exists():
-                        errors.append(f"{m['name']}: target already exists")
-                        continue
-                elif m["status"] == "Enabled":
-                    m["disabled_dir"].mkdir(parents=True, exist_ok=True)
-                    dst = m["disabled_dir"] / m["main"].name
-                else:
-                    m["base_dir"].mkdir(parents=True, exist_ok=True)
-                    dst = m["base_dir"] / m["main"].name
-                shutil.move(str(m["main"]), str(dst))
-            except Exception as exc:
-                errors.append(f"{m['name']}: {exc}")
+        if not self.confirm_game_closed("Enabling or disabling mods"):
+            return
+        errors = [e for m in selected if (e := move_mod_file(m, enable=m["status"] != "Enabled"))]
         if errors:
             messagebox.showerror("Some moves failed", "\n".join(errors) + "\n\nMake sure the game is closed.")
         self.refresh(check_misplaced=False)
@@ -3199,6 +4403,8 @@ class ModManagerApp(tk.Tk):
             if t not in seen:
                 seen.add(t)
                 uniq.append(t)
+        if not self.confirm_game_closed("Uninstalling mods"):
+            return
         listing = "\n".join(f"  • {p}" for p in uniq[:20])
         if len(uniq) > 20:
             listing += f"\n  … and {len(uniq) - 20} more item(s)"
@@ -3227,6 +4433,7 @@ class ModManagerApp(tk.Tk):
                 bucket.mkdir(parents=True, exist_ok=True)
                 records = []
                 manifest_stored = ""
+                failed = False
                 try:
                     for i, p in enumerate(m_targets):
                         if not p.exists():
@@ -3238,20 +4445,30 @@ class ModManagerApp(tk.Tk):
                     if mp.is_file():
                         manifest_stored = "_manifest.json"
                         shutil.move(str(mp), str(bucket / manifest_stored))
-                    meta_obj = {
-                        "name": m["name"],
-                        "kind": m["kind"],
-                        "version": m.get("version", ""),
-                        "removed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "items": records,
-                    }
-                    if manifest_stored:
-                        meta_obj["manifest"] = manifest_stored
-                    (bucket / "_meta.json").write_text(json.dumps(meta_obj, indent=2), encoding="utf-8")
                 except Exception as exc:
-                    messagebox.showerror("Error", f"Uninstall failed for {m['name']}:\n{exc}\n\nMake sure the game is closed.")
+                    failed = True
+                    messagebox.showerror(
+                        "Error",
+                        f"Uninstall failed for {m['name']}:\n{exc}\n\n"
+                        f"{len(records)} item(s) already moved are recoverable from Backup Trash.\n"
+                        "Make sure the game is closed.",
+                    )
+                finally:
+                    if records or manifest_stored:
+                        meta_obj = {
+                            "name": m["name"],
+                            "kind": m["kind"],
+                            "version": m.get("version", ""),
+                            "removed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "items": records,
+                        }
+                        if manifest_stored:
+                            meta_obj["manifest"] = manifest_stored
+                        (bucket / "_meta.json").write_text(json.dumps(meta_obj, indent=2), encoding="utf-8")
+                    else:
+                        shutil.rmtree(bucket, ignore_errors=True)
                 key = m["name"].lower()
-                if key in cache and cache[key].get("source") != "manual":
+                if not failed and key in cache and cache[key].get("source") != "manual":
                     del cache[key]
                     cache_dirty = True
         else:
@@ -3334,8 +4551,12 @@ class ModManagerApp(tk.Tk):
                 menu.add_command(label="Open Config (none)", state="disabled")
 
             menu.add_command(label="Open File Location", command=self.open_folder)
+            if m.get("url"):
+                menu.add_command(label="Open Mod Page", command=lambda u=m["url"]: self._open_mod_url(u))
             menu.add_separator()
+            menu.add_command(label="Set Mod Name…", command=lambda mod=m: self.set_mod_name(mod))
             menu.add_command(label="Set Version…", command=lambda mod=m: self.set_mod_version(mod))
+            menu.add_command(label="Set Mod Page / URL…", command=lambda mod=m: self.set_mod_url(mod))
             if m.get("version_source") == "manual":
                 menu.add_command(label="Clear Manual Version", command=lambda mod=m: self.clear_mod_version(mod))
             menu.add_command(label="Copy File Path", command=lambda p=str(m["main"]): self._copy_to_clipboard(p))
@@ -3356,6 +4577,62 @@ class ModManagerApp(tk.Tk):
         finally:
             menu.grab_release()
 
+    def _open_mod_url(self, url: str):
+        u = (url or "").strip()
+        if not u:
+            return
+        if not re.match(r"^https?://", u, re.IGNORECASE):
+            u = "https://" + u
+        webbrowser.open(u)
+
+    def set_mod_url(self, mod: dict):
+        cur = mod.get("url", "")
+        val = simpledialog.askstring(
+            "Set Mod Page / URL",
+            f"Web page or GitHub URL for {mod['name']} (leave blank to clear):",
+            initialvalue=cur,
+            parent=self,
+        )
+        if val is None:
+            return
+        cache = load_mod_versions_cache(self.lmb_dir)
+        key = mod["name"].lower()
+        entry = dict(cache.get(key)) if isinstance(cache.get(key), dict) else {}
+        if not val.strip():
+            entry.pop("url", None)
+        else:
+            entry["url"] = val.strip()
+        if entry:
+            cache[key] = entry
+        else:
+            cache.pop(key, None)
+        save_mod_versions_cache(self.lmb_dir, cache)
+        self.refresh(check_misplaced=False)
+
+    def set_mod_name(self, mod: dict):
+        cur = mod.get("display_name", "")
+        val = simpledialog.askstring(
+            "Set Mod Name",
+            f"Display name for {mod['name']} (leave blank to use filename):",
+            initialvalue=cur,
+            parent=self,
+        )
+        if val is None:
+            return
+        cache = load_mod_versions_cache(self.lmb_dir)
+        key = mod["name"].lower()
+        entry = dict(cache.get(key)) if isinstance(cache.get(key), dict) else {}
+        if not val.strip():
+            entry.pop("display_name", None)
+        else:
+            entry["display_name"] = val.strip()
+        if entry:
+            cache[key] = entry
+        else:
+            cache.pop(key, None)
+        save_mod_versions_cache(self.lmb_dir, cache)
+        self.refresh(check_misplaced=False)
+
     def set_mod_version(self, mod: dict):
         cur = mod.get("version", "")
         val = simpledialog.askstring(
@@ -3368,21 +4645,36 @@ class ModManagerApp(tk.Tk):
             return
         cache = load_mod_versions_cache(self.lmb_dir)
         key = mod["name"].lower()
+        entry = dict(cache.get(key)) if isinstance(cache.get(key), dict) else {}
         if not val.strip():
-            cache.pop(key, None)
+            entry.pop("version", None)
+            entry.pop("source", None)
         else:
-            cache[key] = {"version": normalize_version(val), "source": "manual"}
+            entry["version"] = normalize_version(val)
+            entry["source"] = "manual"
+        if entry:
+            cache[key] = entry
+        else:
+            cache.pop(key, None)
         save_mod_versions_cache(self.lmb_dir, cache)
         self.refresh(check_misplaced=False)
 
     def clear_mod_version(self, mod: dict):
         cache = load_mod_versions_cache(self.lmb_dir)
-        if cache.pop(mod["name"].lower(), None) is not None:
+        key = mod["name"].lower()
+        entry = dict(cache.get(key)) if isinstance(cache.get(key), dict) else None
+        if entry is not None:
+            entry.pop("version", None)
+            entry.pop("source", None)
+            if entry:
+                cache[key] = entry
+            else:
+                cache.pop(key, None)
             save_mod_versions_cache(self.lmb_dir, cache)
             self.refresh(check_misplaced=False)
 
     def export_mod_list(self, fmt: str, save: bool = False):
-        runner_name = "VODKA" if self.active_runner == "vodka" else "LMB"
+        runner_name = self.runner_label()
         lmb_ver = read_lmb_version(self.lmb_dir)
         vise_ver = read_vise_version(self.lmb_dir)
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

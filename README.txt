@@ -1,4 +1,4 @@
-VISE Mod Studio (v1.02)
+VISE Mod Studio (v1.03)
 ========================
 
 A lightweight, open-source desktop mod manager for VISE (works with
@@ -8,24 +8,47 @@ Built as a single Python file using only the standard library (tkinter).
 
 Features
 --------
-- Multi-Runner Support & Quick Switcher (LMB | VODKA): Supports both LMB
-  (bin\plugins, bin\mods, bin\scripts) and VODKA (flat plugins, mods, scripts)
-  layouts with one-click switching between saved folders.
-- Mod Version Detection: Automatically displays mod versions when available
-  (from vise-bundle.json, PE VS_VERSIONINFO headers, companion update files,
-  .log startup lines, .luau headers, or .zip filenames), plus manual
-  right-click "Set Version..." overrides.
-- Smart Mod Installer (Install Mod...): Auto-sorts .zip, .asi, .dll, and .luau
-  files, shows Old -> New update and duplicate warnings with one-click
-  "Snapshot & Install", protects core VISE DLLs/plugins, and saves install
-  manifests for clean cross-folder uninstalls.
+- Multi-Runner Support & Quick Switcher: Supports both LMB (bin\plugins,
+  bin\mods, bin\scripts) and VODKA (flat plugins, mods, scripts) layouts, plus
+  other VISE runners, with one-click switching between two saved folders.
+  Switcher buttons are labeled automatically (LMB, VODKA, or the folder name),
+  and the header shows a clear runner version badge (e.g. LMB v0.8.1,
+  VODKA v0.9.0-rc.4) next to the VISE version.
+- Start Launcher: Opens the right launcher for whichever runner you're on
+  (larp-launcher.exe, vodka-launcher.exe, or another runner's launcher), and
+  won't open a second copy if it's already running.
+- Mod Profiles (Profiles): Save which mods are enabled as a named profile
+  (e.g. Roleplay, Racing, Vanilla+) and switch setups in one click. The active
+  profile is shown in the status bar; mods installed after a profile was saved
+  are left untouched.
+- Mod Name, Version & Page Detection: The install dialog auto-extracts a
+  friendly mod name and version when available (from vise-bundle.json, PE
+  VS_VERSIONINFO headers, companion update files, .log startup lines, .luau
+  headers, .zip/folder filenames, manifest.json, or README/version.txt) and
+  lets you add an optional Mod Page / URL. Right-click any mod to Open Mod
+  Page, Set Mod Name..., Set Version..., or Set Mod Page / URL... later.
+- Smart Mod Installer (Install Mod... or drag & drop): Drag .zip, .asi, .dll,
+  .luau files, or unzipped mod folders onto the window (or use Install
+  Mod...) to auto-sort them. Mixed bundles route .asi to plugins/, .dll to
+  mods/, and .luau to scripts/ on both LMB and VODKA, with same-stem
+  companions following their binary. Updating an installed mod shows an
+  Old -> New diff with one-click "Snapshot & Install" / "Install Anyway",
+  protect core VISE DLLs/plugins, skip loose README/LICENSE files, and save
+  install manifests for clean cross-folder uninstalls.
+- Hide Core & Installed Date: The Hide Core toggle hides core VISE plugins
+  so they can't be uninstalled by accident, and the mod list shows sortable
+  Installed dates (MM-DD-YYYY) instead of file size.
+- Game-Running Guard: Shows a "Game running" indicator in the header and asks
+  before installing, enabling/disabling, uninstalling, restoring, or migrating
+  while the game is open.
 - Misplaced- & Duplicate-File Detection: Highlights .asi, .dll, and .luau files
   placed in the wrong folder in red (one-click fix), and catches active
   duplicate mods (versioned names like Mod-1.3.0.asi vs Mod.asi, copy tags, or
   identical SHA-256 hashes) with one-click disabling of older copies.
 - Backup Trash & Snapshots (Backups): Reversible uninstalls to .mod-trash\
   (preserving manifests), plus one-click "Mods + Configs" or "Full bin\"
-  snapshots and rollback.
+  snapshots and rollback. Shows how much space backups use, with a one-click
+  Empty Trash.
 - Two-Way Migration (Migrate Mods...): Moves mods and user configs between
   VODKA and LMB with a Swap button, skipping conflicting vise-mnk.asi, core
   files, and newer destination files.
@@ -33,7 +56,8 @@ Features
   files, Kerosene auto hotkeys, and active duplicates; auto-discovers keybinding
   files; and exports your mod list (Export) as Markdown, plain text, or JSON.
 - Keyboard Shortcuts: F5 refresh, Ctrl+F search, Delete uninstall selected,
-  Enter open config.
+  Enter open config, Esc close dialogs. Text fields everywhere support
+  right-click Cut/Copy/Paste/Select All and Ctrl+A/C/V/X.
 
 Requirements
 ------------
@@ -45,12 +69,12 @@ Quick Start
 1. Download "VISE-Mod-Studio-win64.zip" from the latest GitHub release and
    extract the folder anywhere you like.
 2. Run "VISE Mod Studio.exe".
-   (Or run from source: download "VISE-Mod-Studio-v1.0.2-source.zip" and
+   (Or run from source: download "VISE-Mod-Studio-v1.0.3-source.zip" and
    double-click vise_mod_studio.pyw — requires Python 3.10+, stdlib only.)
 3. Follow the First-Time Setup window to select your LMB or VODKA folder.
 
 Note: Close the game before enabling, disabling, uninstalling, or restoring
-mod files.
+mod files. VISE Mod Studio warns you if it detects the game is still running.
 
 Building a Standalone .exe (Optional)
 -------------------------------------
@@ -65,7 +89,8 @@ Uninstalling
 VISE Mod Studio is fully portable and does not modify the Windows Registry or
 install background services. To uninstall, delete the extracted VISE Mod Studio
 folder (and optionally delete .mod-trash, .config-snapshots, .mod-manifests,
-and .mod-versions.json inside your runner folder if you no longer need backups).
+.mod-versions.json, and .mod-profiles.json inside your runner folder if you no
+longer need backups or profiles).
 
 Code Signing Policy
 -------------------
