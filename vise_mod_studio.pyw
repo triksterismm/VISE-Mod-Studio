@@ -18,8 +18,8 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP_VERSION = "1.03"
-DETAIL_HINT = "Select one or more mods (Ctrl/Shift). Double-click a mod to open its config. Drag mod files onto the window to install."
+APP_VERSION = "1.04"
+DETAIL_HINT = "Select one or more mods (Ctrl/Shift). Double-click a mod to edit its info. Drag mod files onto the window to install."
 GAME_POLL_MS = 4000
 
 if getattr(sys, "frozen", False):
@@ -37,7 +37,27 @@ MOD_EXTS = {".asi", ".dll", ".luau"}
 MOD_FOLDER_NAMES = {"plugins", "mods", "scripts", ".disabled"}
 RUNNER_STATE_DIRS = {".config-snapshots", ".mod-trash", MANIFEST_DIR_NAME}
 ARCHIVE_DOC_EXTS = {"", ".txt", ".md", ".rtf", ".html", ".pdf"}
-ARCHIVE_DOC_RE = re.compile(r"^(?:readme|license|licence|changelog|changes|credits)(?:[._-].*)?$|\.md$", re.IGNORECASE)
+ARCHIVE_DOC_RE = re.compile(
+    r"^(?:readme|license|licence|copying|notice|third[-_]?party|changelog|changes|credits|authors|sha256sums|checksums)(?:[._-].*)?$|\.md$",
+    re.IGNORECASE,
+)
+ARCHIVE_JUNK_DIRS = {"installer", "installers", "source", "src", "docs", "doc", "licenses", "licence", ".git", ".github", "__pycache__"}
+ARCHIVE_INSTALLER_EXTS = {".bat", ".cmd", ".ps1", ".sh"}
+ARCHIVE_INSTALLER_EXE_RE = re.compile(r"(?:setup|install|uninstall)", re.IGNORECASE)
+ARCHIVE_SETUP_EXE_RE = re.compile(r"(?:setup|install)", re.IGNORECASE)
+
+
+class SetupExeRequiredError(ValueError):
+    """Raised when a package must be installed by its own setup .exe.
+
+    Such packages (e.g. a ``files/`` payload plus ``*Setup.exe`` with no
+    standard ``plugins/``/``mods/``/``scripts/`` layout and no loose top-level
+    ``.asi``/``.dll``/``.luau``) must not be dumped into ``plugins/``.
+    """
+
+    def __init__(self, setup_rel: str):
+        self.setup_rel = setup_rel
+        super().__init__(f"run the included setup program ({setup_rel}) instead")
 KEROSENE_EXTRA_KEYS = [
     "clean_key",
     "ghost_key",
@@ -248,10 +268,42 @@ _BUNDLE_META_NAMES = {
 }
 
 
-def extract_bundle_metadata(named_texts: list[tuple[str, str]]) -> tuple[str, str]:
-    """Extract (mod_name, version) from metadata/readme files inside a ZIP or dropped folder."""
+_URL_RE = re.compile(r"https?://[^\s<>\"')\]`]+", re.IGNORECASE)
+_URL_SKIP_RE = re.compile(
+    r"(?:raw\.githubusercontent\.com|opensource\.org|gnu\.org|creativecommons\.org|"
+    r"choosealicense\.com|spdx\.org|signpath\.(?:io|org)|img\.shields\.io|"
+    r"github\.com/letilav0/vise(?:/|$)|\.(?:png|jpe?g|gif|webp|svg|ico)(?:\?|$))",
+    re.IGNORECASE,
+)
+
+
+def _extract_mod_url_from_text(txt: str) -> str:
+    """Pick the best mod page / repository URL from README or metadata text."""
+    candidates: list[str] = []
+    for m in _URL_RE.finditer(txt):
+        u = m.group(0).rstrip(".,;:!)")
+        if _URL_SKIP_RE.search(u):
+            continue
+        if u not in candidates:
+            candidates.append(u)
+    if not candidates:
+        return ""
+    # Prefer dedicated mod sites, then GitHub repos, then first clean link
+    for pat in (
+        r"gta6-mods\.|nexusmods\.com|gta5-mods\.com|moddb\.com|lcpdfr\.com",
+        r"github\.com/[^/]+/[^/]+",
+    ):
+        for u in candidates:
+            if re.search(pat, u, re.IGNORECASE):
+                return u
+    return candidates[0]
+
+
+def extract_bundle_metadata(named_texts: list[tuple[str, str]]) -> tuple[str, str, str]:
+    """Extract (mod_name, version, url) from metadata/readme files inside a ZIP or dropped folder."""
     found_name = ""
     found_ver = ""
+    found_url = ""
     # Prefer structured JSON/version files over README/CHANGELOG
     ordered = sorted(
         named_texts,
@@ -273,6 +325,13 @@ def extract_bundle_metadata(named_texts: list[tuple[str, str]]) -> tuple[str, st
                         n = str(data.get("display_name") or data.get("name") or data.get("title") or "").strip()
                         if n and len(n) <= 80:
                             found_name = n
+                    if not found_url:
+                        raw_u = data.get("url") or data.get("homepage") or data.get("mod_page") or data.get("repository") or ""
+                        if isinstance(raw_u, dict):
+                            raw_u = raw_u.get("url") or ""
+                        u = str(raw_u).strip()
+                        if u.startswith(("http://", "https://")) and not _URL_SKIP_RE.search(u):
+                            found_url = u
             except Exception:
                 pass
         elif nl.endswith("_update.txt"):
@@ -286,7 +345,7 @@ def extract_bundle_metadata(named_texts: list[tuple[str, str]]) -> tuple[str, st
                 if first and re.match(r"^[vV]?\d+\.\d+", first):
                     found_ver = normalize_version(first)
         else:
-            # README / CHANGELOG: check first 25 lines for heading & version
+            # README / CHANGELOG: check first 25 lines for heading & version, full text for mod URL
             lines = txt.splitlines()[:25]
             if not found_name:
                 for line in lines[:5]:
@@ -302,9 +361,11 @@ def extract_bundle_metadata(named_texts: list[tuple[str, str]]) -> tuple[str, st
                     if mv:
                         found_ver = normalize_version(mv.group(1))
                         break
-        if found_name and found_ver:
+            if not found_url:
+                found_url = _extract_mod_url_from_text(txt)
+        if found_name and found_ver and found_url:
             break
-    return found_name, found_ver
+    return found_name, found_ver, found_url
 
 
 def _pe_rva_to_offset(sections: list[tuple[int, int, int, int]], rva: int) -> int | None:
@@ -1238,9 +1299,41 @@ def _plan_entries_install(
     if all_under_one and next(iter(first_dirs)) not in {"plugins", "mods", "scripts", "bin"}:
         entries = [(raw, parts[1:]) for raw, parts in entries]
 
-    # If entries start with bin/
-    if all(parts[0].lower() == "bin" and len(parts) > 1 for _, parts in entries):
+    # If the archive/folder contains a structured bin/{plugins,mods,scripts}/ layout,
+    # install ONLY the contents of bin/ and skip root-level installers/docs/extra folders.
+    has_bin_layout = any(
+        parts[0].lower() == "bin" and len(parts) >= 3 and parts[1].lower() in {"plugins", "mods", "scripts"}
+        for _, parts in entries
+    )
+    if has_bin_layout:
+        kept: list[tuple[str | Path, list[str]]] = []
+        for raw, parts in entries:
+            if parts[0].lower() == "bin" and len(parts) > 1:
+                kept.append((raw, parts[1:]))
+            elif skipped is not None:
+                skipped.append("/".join(parts))
+        entries = kept
+    elif all(parts[0].lower() == "bin" and len(parts) > 1 for _, parts in entries):
         entries = [(raw, parts[1:]) for raw, parts in entries]
+
+    has_structured_layout = any(
+        parts[0].lower() in {"plugins", "mods", "scripts"} and len(parts) >= 2
+        for _, parts in entries
+    )
+
+    # Packages that ship their own setup .exe and have no standard layout and
+    # no loose top-level mod binary are built by that setup program (often
+    # against the game files) -- refuse to dump their payload into plugins/.
+    _setup_exes = [
+        "/".join(parts)
+        for _, parts in entries
+        if Path(parts[-1]).suffix.lower() == ".exe" and ARCHIVE_SETUP_EXE_RE.search(parts[-1])
+    ]
+    _has_top_binary = any(
+        Path(parts[-1]).suffix.lower() in MOD_EXTS for _, parts in entries if len(parts) == 1
+    )
+    if _setup_exes and not has_bin_layout and not has_structured_layout and not _has_top_binary:
+        raise SetupExeRequiredError(_setup_exes[0])
 
     # Detect dominant single binary type for loose companion files
     top_exts = {Path(parts[-1]).suffix.lower() for _, parts in entries if len(parts) == 1}
@@ -1266,10 +1359,24 @@ def _plan_entries_install(
         p0 = parts[0].lower()
         fname = parts[-1]
         ext = Path(fname).suffix.lower()
+        rel_disp = "/".join(parts)
 
-        if len(parts) == 1 and has_mod_payload and ext in ARCHIVE_DOC_EXTS and ARCHIVE_DOC_RE.search(fname):
+        # Skip non-mod folders (installer/, source/, docs/, licenses/, etc.)
+        if any(seg.lower() in ARCHIVE_JUNK_DIRS for seg in parts[:-1]):
             if skipped is not None:
-                skipped.append(fname)
+                skipped.append(rel_disp)
+            continue
+
+        # Skip installer scripts & setup executables
+        if ext in ARCHIVE_INSTALLER_EXTS or (ext == ".exe" and ARCHIVE_INSTALLER_EXE_RE.search(fname)):
+            if skipped is not None:
+                skipped.append(rel_disp)
+            continue
+
+        # Skip license, readme, changelog, third-party, and checksum files
+        if ext in ARCHIVE_DOC_EXTS and ARCHIVE_DOC_RE.search(fname):
+            if skipped is not None:
+                skipped.append(rel_disp)
             continue
 
         if p0 in {"plugins", "mods", "scripts"} and len(parts) >= 2:
@@ -1280,8 +1387,17 @@ def _plan_entries_install(
             dst = bin_dir / "mods" / fname
         elif len(parts) == 1 and ext == ".luau":
             dst = bin_dir / "scripts" / fname
+        elif has_structured_layout:
+            # Structured mod archive/folder: ignore stray files/folders outside plugins/mods/scripts
+            if skipped is not None:
+                skipped.append(rel_disp)
+            continue
         elif len(parts) == 1 and Path(fname).stem.lower() in stem_dirs:
             dst = stem_dirs[Path(fname).stem.lower()] / fname
+        elif not has_mod_payload and len(parts) == 1:
+            if skipped is not None:
+                skipped.append(rel_disp)
+            continue
         else:
             dst = default_dir.joinpath(*parts)
 
@@ -2770,22 +2886,55 @@ class InstallConfirmDialog(tk.Toplevel):
             highlightthickness=1, highlightbackground=EDGE, font=("Segoe UI", 9),
         ).pack(side="left", fill="x", expand=True, padx=(6, 0), ipady=3)
 
+        btns = tk.Frame(self, bg=BG)
+        btns.pack(side="bottom", fill="x", padx=16, pady=(8, 12))
+
+        if has_warn:
+            tk.Button(
+                btns, text="Snapshot & Install", bg=GREEN, fg="#0b1410",
+                activebackground="#5ed49a", relief="flat", bd=0, highlightthickness=0,
+                font=("Segoe UI", 9, "bold"), padx=14, pady=7, cursor="hand2",
+                command=lambda: self._finish("snapshot_install"),
+            ).pack(side="left", padx=(0, 8))
+
+        tk.Button(
+            btns,
+            text="Install Anyway" if has_warn else "Install",
+            bg=AMBER if has_warn else ACCENT,
+            fg="#1a1200" if has_warn else "#0b1020",
+            activebackground=ACCENT, relief="flat", bd=0, highlightthickness=0,
+            font=("Segoe UI", 9, "bold"), padx=14, pady=7, cursor="hand2",
+            command=lambda: self._finish("install"),
+        ).pack(side="left")
+
+        tk.Button(
+            btns, text="Cancel", bg=CAP, fg=FG, activebackground=EDGE,
+            relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9),
+            padx=14, pady=7, cursor="hand2", command=lambda: self._finish("cancel"),
+        ).pack(side="right")
+
         if updates:
+            shown_u = updates[:5]
+            if len(updates) > 5:
+                shown_u = shown_u + [f"… and {len(updates) - 5} more (see list below)"]
             upd_box = tk.Frame(self, bg="#382c18", highlightthickness=1, highlightbackground=AMBER)
             upd_box.pack(fill="x", padx=16, pady=(0, 6))
             tk.Label(
                 upd_box,
-                text="Update / Overwrite Detected:\n" + "\n".join(f"  • {u}" for u in updates),
+                text="Update / Overwrite Detected:\n" + "\n".join(f"  • {u}" for u in shown_u),
                 bg="#382c18", fg=AMBER, font=("Segoe UI", 9, "bold"),
                 justify="left", anchor="w", padx=10, pady=7, wraplength=700,
             ).pack(fill="x")
 
         if warnings:
+            shown_w = warnings[:5]
+            if len(warnings) > 5:
+                shown_w = shown_w + [f"… and {len(warnings) - 5} more"]
             warn_box = tk.Frame(self, bg="#3d1e22", highlightthickness=1, highlightbackground=RED)
             warn_box.pack(fill="x", padx=16, pady=(0, 6))
             tk.Label(
                 warn_box,
-                text="\n".join(f"  • {w}" for w in warnings),
+                text="\n".join(f"  • {w}" for w in shown_w),
                 bg="#3d1e22", fg=RED, font=("Segoe UI", 9),
                 justify="left", anchor="w", padx=10, pady=6, wraplength=700,
             ).pack(fill="x")
@@ -2817,33 +2966,6 @@ class InstallConfirmDialog(tk.Toplevel):
             else:
                 tag = "overwrite" if status in ("Overwrite", "Update", "Duplicate") else "new"
             tree.insert("", "end", tags=(tag,), values=(status, src_txt, dst_txt))
-
-        btns = tk.Frame(self, bg=BG)
-        btns.pack(fill="x", padx=16, pady=(8, 12))
-
-        if has_warn:
-            tk.Button(
-                btns, text="Snapshot & Install", bg=GREEN, fg="#0b1410",
-                activebackground="#5ed49a", relief="flat", bd=0, highlightthickness=0,
-                font=("Segoe UI", 9, "bold"), padx=14, pady=7, cursor="hand2",
-                command=lambda: self._finish("snapshot_install"),
-            ).pack(side="left", padx=(0, 8))
-
-        tk.Button(
-            btns,
-            text="Install Anyway" if has_warn else "Install",
-            bg=AMBER if has_warn else ACCENT,
-            fg="#1a1200" if has_warn else "#0b1020",
-            activebackground=ACCENT, relief="flat", bd=0, highlightthickness=0,
-            font=("Segoe UI", 9, "bold"), padx=14, pady=7, cursor="hand2",
-            command=lambda: self._finish("install"),
-        ).pack(side="left")
-
-        tk.Button(
-            btns, text="Cancel", bg=CAP, fg=FG, activebackground=EDGE,
-            relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9),
-            padx=14, pady=7, cursor="hand2", command=lambda: self._finish("cancel"),
-        ).pack(side="right")
 
         self.protocol("WM_DELETE_WINDOW", lambda: self._finish("cancel"))
         self.wait_window(self)
@@ -2892,8 +3014,8 @@ class ModManagerApp(tk.Tk):
         self.hide_core: bool = bool(self.cfg.get("hide_core", False))
         self.search_var = tk.StringVar()
         self.use_trash_var = tk.BooleanVar(value=bool(self.cfg.get("use_trash", True)))
-        self.sort_col: str | None = None
-        self.sort_asc: bool = True
+        self.sort_col: str | None = "installed"
+        self.sort_asc: bool = False
         self.active_profile: str = ""
         self.search_var.trace_add("write", lambda *_: self.apply_filter())
 
@@ -3237,6 +3359,24 @@ class ModManagerApp(tk.Tk):
             foreground=[("selected", "#ffffff")],
         )
         style.map("Treeview.Heading", background=[("active", CAP)])
+        # Dark scrollbar (clam defaults to light grey)
+        for _sb_style in ("Vertical.TScrollbar", "Horizontal.TScrollbar", "TScrollbar"):
+            style.configure(
+                _sb_style,
+                background="#262c39",
+                troughcolor="#0d1015",
+                bordercolor="#0d1015",
+                lightcolor="#262c39",
+                darkcolor="#0d1015",
+                arrowcolor="#7c8699",
+                relief="flat",
+                borderwidth=0,
+            )
+            style.map(
+                _sb_style,
+                background=[("active", "#343c4d"), ("pressed", "#404a5e")],
+                arrowcolor=[("active", "#b8c0d0"), ("pressed", "#d6dbe6")],
+            )
 
     def _build_ui(self):
         # Header
@@ -3414,20 +3554,20 @@ class ModManagerApp(tk.Tk):
         list_frame = tk.Frame(self, bg=PANEL, highlightthickness=1, highlightbackground=EDGE)
         list_frame.pack(fill="both", expand=True, padx=18, pady=(0, 10))
 
-        cols = ("status", "name", "kind", "version", "installed", "extras")
+        cols = ("status", "name", "kind", "version", "installed", "page")
         self.tree = ttk.Treeview(list_frame, columns=cols, show="headings", selectmode="extended")
         self.tree.heading("status", text="Status", command=lambda: self.toggle_sort("status"))
         self.tree.heading("name", text="Mod File", command=lambda: self.toggle_sort("name"))
         self.tree.heading("kind", text="Type", command=lambda: self.toggle_sort("kind"))
         self.tree.heading("version", text="Version", command=lambda: self.toggle_sort("version"))
-        self.tree.heading("installed", text="Installed", command=lambda: self.toggle_sort("installed"))
-        self.tree.heading("extras", text="Companion Files / Hint")
-        self.tree.column("status", width=102, anchor="center")
-        self.tree.column("name", width=250, anchor="w")
-        self.tree.column("kind", width=116, anchor="center")
-        self.tree.column("version", width=110, anchor="center")
-        self.tree.column("installed", width=96, anchor="center")
-        self.tree.column("extras", width=310, anchor="w")
+        self.tree.heading("installed", text="Installed ▼", command=lambda: self.toggle_sort("installed"))
+        self.tree.heading("page", text="Mod Page")
+        self.tree.column("status", width=102, minwidth=86, anchor="center", stretch=False)
+        self.tree.column("name", width=360, minwidth=220, anchor="w", stretch=True)
+        self.tree.column("kind", width=116, minwidth=90, anchor="center", stretch=False)
+        self.tree.column("version", width=110, minwidth=80, anchor="center", stretch=False)
+        self.tree.column("installed", width=112, minwidth=104, anchor="center", stretch=False)
+        self.tree.column("page", width=108, minwidth=100, anchor="center", stretch=False)
 
         self.tree.tag_configure("enabled", foreground=FG)
         self.tree.tag_configure("disabled", foreground=AMBER)
@@ -3435,13 +3575,16 @@ class ModManagerApp(tk.Tk):
         self.tree.tag_configure("misplaced", foreground=RED, background="#2c1a1d")
         self.tree.tag_configure("duplicate", foreground=AMBER, background="#332614")
 
-        sb = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
+        self._page_btns: dict[str, tk.Button] = {}
+        sb = ttk.Scrollbar(list_frame, orient="vertical", command=self._on_tree_yview)
+        self.tree.configure(yscrollcommand=lambda lo, hi: (sb.set(lo, hi), self.after_idle(self._sync_page_buttons)))
         self.tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
         self.tree.bind("<<TreeviewSelect>>", lambda *_: self.update_detail())
-        self.tree.bind("<Double-1>", lambda *_: self.open_config())
+        self.tree.bind("<Configure>", self._on_tree_configure)
+        self.tree.bind("<ButtonRelease-1>", lambda *_: self.after_idle(self._sync_page_buttons))
+        self.tree.bind("<Double-1>", self._on_tree_double_click)
         self.tree.bind("<Button-3>", self._show_context_menu)
 
         # Detail line
@@ -3761,6 +3904,16 @@ class ModManagerApp(tk.Tk):
         cache[key] = entry
         save_mod_versions_cache(self.lmb_dir, cache)
 
+    def _warn_setup_required(self, source_name: str, exc: SetupExeRequiredError):
+        messagebox.showwarning(
+            "Installer Required",
+            f"'{source_name}' can't be installed by drag & drop -- it needs its own setup program.\n\n"
+            f"Extract it fully first, then run:\n{exc.setup_rel}\n\n"
+            f"VISE Mod Studio didn't install any files from this package "
+            f"(it has no standard plugins/mods/scripts layout).",
+            parent=self,
+        )
+
     def install_mod_paths(self, paths: list[str]):
         if not self.confirm_game_closed("Installing mods"):
             return
@@ -3775,6 +3928,9 @@ class ModManagerApp(tk.Tk):
                 doc_skips: list[str] = []
                 try:
                     plan = plan_folder_install(src, self.lmb_dir, doc_skips)
+                except SetupExeRequiredError as exc:
+                    self._warn_setup_required(src.name, exc)
+                    continue
                 except Exception as exc:
                     skipped.append(f"{src.name}: {exc}")
                     continue
@@ -3791,7 +3947,7 @@ class ModManagerApp(tk.Tk):
                                 meta_texts.append((item.name, item.read_text(encoding="utf-8-sig", errors="replace")))
                         except OSError:
                             pass
-                bundle_name, bundle_ver = extract_bundle_metadata(meta_texts)
+                bundle_name, bundle_ver, bundle_url = extract_bundle_metadata(meta_texts)
                 folder_ver = folder_ver or bundle_ver
                 detected_name = bundle_name or extract_mod_name_from_source(src.name)
                 rows: list[tuple[str, str, str]] = []
@@ -3849,9 +4005,15 @@ class ModManagerApp(tk.Tk):
                     rows.append(("Skip (doc)", doc, "—"))
 
                 detected_ver = next((mv for _, mv in mod_entries if mv), folder_ver)
+                _cache = load_mod_versions_cache(self.lmb_dir)
+                _existing_url = next(
+                    (str(_cache[mn.lower()].get("url") or "").strip() for mn, _ in mod_entries if isinstance(_cache.get(mn.lower()), dict) and _cache[mn.lower()].get("url")),
+                    "",
+                )
                 dlg = InstallConfirmDialog(
                     self, f"{src.name}/", rows, updates, warnings,
                     detected_name=detected_name, detected_version=detected_ver,
+                    detected_url=_existing_url or bundle_url,
                 )
                 if dlg.result == "cancel":
                     continue
@@ -3892,6 +4054,9 @@ class ModManagerApp(tk.Tk):
                 doc_skips: list[str] = []
                 try:
                     plan = plan_zip_install(src, self.lmb_dir, doc_skips)
+                except SetupExeRequiredError as exc:
+                    self._warn_setup_required(src.name, exc)
+                    continue
                 except Exception as exc:
                     skipped.append(f"{src.name}: {exc}")
                     continue
@@ -3917,7 +4082,7 @@ class ModManagerApp(tk.Tk):
                                 meta_texts.append((bname, zf.read(zi.filename).decode("utf-8-sig", errors="replace")))
                             except Exception:
                                 pass
-                    bundle_name, bundle_ver = extract_bundle_metadata(meta_texts)
+                    bundle_name, bundle_ver, bundle_url = extract_bundle_metadata(meta_texts)
                     zip_ver = zip_ver or bundle_ver
                     detected_name = bundle_name or extract_mod_name_from_source(src.name)
 
@@ -3969,9 +4134,15 @@ class ModManagerApp(tk.Tk):
                         rows.append(("Skip (doc)", doc, "—"))
 
                     detected_ver = next((mv for _, mv in mod_entries if mv), zip_ver)
+                    _cache = load_mod_versions_cache(self.lmb_dir)
+                    _existing_url = next(
+                        (str(_cache[mn.lower()].get("url") or "").strip() for mn, _ in mod_entries if isinstance(_cache.get(mn.lower()), dict) and _cache[mn.lower()].get("url")),
+                        "",
+                    )
                     dlg = InstallConfirmDialog(
                         self, src.name, rows, updates, warnings,
                         detected_name=detected_name, detected_version=detected_ver,
+                        detected_url=_existing_url or bundle_url,
                     )
                     if dlg.result == "cancel":
                         continue
@@ -4060,9 +4231,15 @@ class ModManagerApp(tk.Tk):
                         if isinstance(old_entry, dict)
                         else ""
                     ) or extract_mod_name_from_source(src.name)
+                    detected_url = (
+                        str(old_entry.get("url") or "").strip()
+                        if isinstance(old_entry, dict)
+                        else ""
+                    )
                     dlg = InstallConfirmDialog(
                         self, src.name, [(action_lbl, src.name, rel_dst)], updates, warnings,
                         detected_name=detected_name, detected_version=new_ver,
+                        detected_url=detected_url,
                     )
                     dlg_shown = True
                     if dlg.result == "cancel":
@@ -4258,7 +4435,7 @@ class ModManagerApp(tk.Tk):
             items.append(m)
 
         if self.sort_col == "name":
-            items.sort(key=lambda m: m["name"].lower(), reverse=not self.sort_asc)
+            items.sort(key=lambda m: (m.get("display_name") or m["name"]).lower(), reverse=not self.sort_asc)
         elif self.sort_col == "status":
             rank = {"Misplaced": 0, "Enabled": 1, "Disabled": 2}
             items.sort(
@@ -4289,20 +4466,16 @@ class ModManagerApp(tk.Tk):
             dname = m.get("display_name", "")
             name_txt = f"{dname}  ({m['name']})" if dname and dname.lower() != m["stem"].lower() else m["name"]
             if m.get("misplaced"):
-                status_text, extras, tag = "Misplaced", m.get("target_hint", "Wrong folder"), "misplaced"
+                status_text, page_txt, tag = "Misplaced", m.get("target_hint", "Wrong folder"), "misplaced"
             else:
                 status_text = m["status"] + (" (Dup)" if is_dup else (" (Core)" if m["core"] else ""))
-                parts = [c.name + ("/" if c.is_dir() else "") for c in m["companions"]]
-                m_extras = m.get("manifest_extras", [])
-                if m_extras:
-                    parts.append(f"+{len(m_extras)} manifest")
-                extras = ", ".join(parts) or "—"
-                if is_dup:
-                    extras = "DUPLICATE — " + extras if extras != "—" else "DUPLICATE active mod"
+                page_txt = ""
                 tag = "duplicate" if is_dup else ("core" if m["core"] else ("enabled" if m["status"] == "Enabled" else "disabled"))
             self.tree.insert("", "end", iid=str(idx), tags=(tag,), values=(
-                status_text, name_txt, m["kind"], ver_txt, m.get("installed_date") or "—", extras
+                status_text, name_txt, m["kind"], ver_txt, m.get("installed_date") or "—", page_txt
             ))
+        self._autofit_columns()
+        self.after_idle(self._sync_page_buttons)
 
         enabled_count = sum(1 for m in self.all_mods if m["status"] == "Enabled")
         disabled_count = sum(1 for m in self.all_mods if m["status"] == "Disabled")
@@ -4554,9 +4727,7 @@ class ModManagerApp(tk.Tk):
             if m.get("url"):
                 menu.add_command(label="Open Mod Page", command=lambda u=m["url"]: self._open_mod_url(u))
             menu.add_separator()
-            menu.add_command(label="Set Mod Name…", command=lambda mod=m: self.set_mod_name(mod))
-            menu.add_command(label="Set Version…", command=lambda mod=m: self.set_mod_version(mod))
-            menu.add_command(label="Set Mod Page / URL…", command=lambda mod=m: self.set_mod_url(mod))
+            menu.add_command(label="Edit Mod Info…", command=lambda mod=m: self.edit_mod_info(mod))
             if m.get("version_source") == "manual":
                 menu.add_command(label="Clear Manual Version", command=lambda mod=m: self.clear_mod_version(mod))
             menu.add_command(label="Copy File Path", command=lambda p=str(m["main"]): self._copy_to_clipboard(p))
@@ -4585,79 +4756,97 @@ class ModManagerApp(tk.Tk):
             u = "https://" + u
         webbrowser.open(u)
 
-    def set_mod_url(self, mod: dict):
-        cur = mod.get("url", "")
-        val = simpledialog.askstring(
-            "Set Mod Page / URL",
-            f"Web page or GitHub URL for {mod['name']} (leave blank to clear):",
-            initialvalue=cur,
-            parent=self,
-        )
-        if val is None:
-            return
-        cache = load_mod_versions_cache(self.lmb_dir)
-        key = mod["name"].lower()
-        entry = dict(cache.get(key)) if isinstance(cache.get(key), dict) else {}
-        if not val.strip():
-            entry.pop("url", None)
-        else:
-            entry["url"] = val.strip()
-        if entry:
-            cache[key] = entry
-        else:
-            cache.pop(key, None)
-        save_mod_versions_cache(self.lmb_dir, cache)
-        self.refresh(check_misplaced=False)
+    def edit_mod_info(self, mod: dict, focus_field: str = "name"):
+        dlg = tk.Toplevel(self)
+        dlg.title(f"Edit Mod Info — {mod['name']}")
+        dlg.configure(bg=BG)
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
 
-    def set_mod_name(self, mod: dict):
-        cur = mod.get("display_name", "")
-        val = simpledialog.askstring(
-            "Set Mod Name",
-            f"Display name for {mod['name']} (leave blank to use filename):",
-            initialvalue=cur,
-            parent=self,
-        )
-        if val is None:
-            return
-        cache = load_mod_versions_cache(self.lmb_dir)
-        key = mod["name"].lower()
-        entry = dict(cache.get(key)) if isinstance(cache.get(key), dict) else {}
-        if not val.strip():
-            entry.pop("display_name", None)
-        else:
-            entry["display_name"] = val.strip()
-        if entry:
-            cache[key] = entry
-        else:
-            cache.pop(key, None)
-        save_mod_versions_cache(self.lmb_dir, cache)
-        self.refresh(check_misplaced=False)
+        body = tk.Frame(dlg, bg=BG, padx=18, pady=14)
+        body.pack(fill="both", expand=True)
 
-    def set_mod_version(self, mod: dict):
-        cur = mod.get("version", "")
-        val = simpledialog.askstring(
-            "Set Mod Version",
-            f"Version for {mod['name']} (leave blank to clear):",
-            initialvalue=cur,
-            parent=self,
-        )
-        if val is None:
-            return
-        cache = load_mod_versions_cache(self.lmb_dir)
-        key = mod["name"].lower()
-        entry = dict(cache.get(key)) if isinstance(cache.get(key), dict) else {}
-        if not val.strip():
-            entry.pop("version", None)
-            entry.pop("source", None)
-        else:
-            entry["version"] = normalize_version(val)
-            entry["source"] = "manual"
-        if entry:
-            cache[key] = entry
-        else:
-            cache.pop(key, None)
-        save_mod_versions_cache(self.lmb_dir, cache)
-        self.refresh(check_misplaced=False)
+        tk.Label(
+            body, text=mod["name"], bg=BG, fg=FG,
+            font=("Segoe UI", 11, "bold"), anchor="w",
+        ).pack(fill="x", pady=(0, 10))
+
+        name_var = tk.StringVar(value=mod.get("display_name", ""))
+        ver_var = tk.StringVar(value=mod.get("version", ""))
+        url_var = tk.StringVar(value=mod.get("url", ""))
+
+        def _row(label_text: str, var: tk.StringVar) -> tk.Entry:
+            tk.Label(body, text=label_text, bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w").pack(fill="x", pady=(4, 2))
+            e = tk.Entry(
+                body, textvariable=var, width=52, bg=CARD, fg=FG,
+                insertbackground=FG, relief="flat", font=("Segoe UI", 10),
+                highlightthickness=1, highlightbackground=EDGE, highlightcolor=ACCENT,
+            )
+            e.pack(fill="x", ipady=4, pady=(0, 4))
+            return e
+
+        e_name = _row("Mod Name (leave blank to use filename):", name_var)
+        e_ver = _row("Version (leave blank to clear):", ver_var)
+        e_url = _row("Mod Page / URL (optional):", url_var)
+
+        def _save(*_args):
+            cache = load_mod_versions_cache(self.lmb_dir)
+            key = mod["name"].lower()
+            entry = dict(cache.get(key)) if isinstance(cache.get(key), dict) else {}
+
+            n_val = name_var.get().strip()
+            if n_val:
+                entry["display_name"] = n_val
+            else:
+                entry.pop("display_name", None)
+
+            v_val = ver_var.get().strip()
+            if v_val:
+                if v_val != (mod.get("version") or ""):
+                    entry["version"] = normalize_version(v_val)
+                    entry["source"] = "manual"
+            else:
+                entry.pop("version", None)
+                entry.pop("source", None)
+
+            u_val = url_var.get().strip()
+            if u_val:
+                entry["url"] = u_val
+            else:
+                entry.pop("url", None)
+
+            if entry:
+                cache[key] = entry
+            else:
+                cache.pop(key, None)
+            save_mod_versions_cache(self.lmb_dir, cache)
+            dlg.destroy()
+            self.refresh(check_misplaced=False)
+
+        btn_row = tk.Frame(body, bg=BG)
+        btn_row.pack(fill="x", pady=(12, 0))
+        tk.Button(
+            btn_row, text="Cancel", command=dlg.destroy,
+            bg=CARD, fg=FG, activebackground=PANEL, activeforeground=FG,
+            relief="flat", font=("Segoe UI", 9), padx=14, pady=5, cursor="hand2",
+        ).pack(side="right", padx=(8, 0))
+        tk.Button(
+            btn_row, text="Save", command=_save,
+            bg=ACCENT, fg="#0b1020", activebackground=ACCENT, activeforeground="#0b1020",
+            relief="flat", font=("Segoe UI", 9, "bold"), padx=18, pady=5, cursor="hand2",
+        ).pack(side="right")
+
+        dlg.bind("<Return>", _save)
+        dlg.bind("<Escape>", lambda *_: dlg.destroy())
+
+        dlg.update_idletasks()
+        px = self.winfo_rootx() + (self.winfo_width() - dlg.winfo_width()) // 2
+        py = self.winfo_rooty() + (self.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(px, 20)}+{max(py, 20)}")
+        target = {"name": e_name, "version": e_ver, "url": e_url}.get(focus_field, e_name)
+        target.focus_set()
+        target.select_range(0, "end")
 
     def clear_mod_version(self, mod: dict):
         cache = load_mod_versions_cache(self.lmb_dir)
@@ -4765,13 +4954,144 @@ class ModManagerApp(tk.Tk):
         label = "Markdown table" if fmt == "md" else "plain text list"
         self.detail_label.configure(text=f"Copied {len(mods_sorted)} mod(s) as {label} to clipboard.")
 
+    def _on_tree_double_click(self, event):
+        if self.tree.identify_region(event.x, event.y) not in ("cell", "tree"):
+            return
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        try:
+            m = self.visible_mods[int(iid)]
+        except (ValueError, IndexError):
+            return
+        self.edit_mod_info(m)
+
+    def _on_tree_yview(self, *args):
+        self.tree.yview(*args)
+        self.after_idle(self._sync_page_buttons)
+
+    def _on_tree_configure(self, _event=None):
+        if getattr(self, "_autofit_scheduled", False):
+            return
+        self._autofit_scheduled = True
+
+        def _run():
+            self._autofit_scheduled = False
+            self._autofit_columns()
+            self._sync_page_buttons()
+
+        self.after_idle(_run)
+
+    def _autofit_columns(self):
+        try:
+            import tkinter.font as tkfont
+            cell_font = tkfont.Font(family="Segoe UI", size=9)
+            hdr_font = tkfont.Font(family="Segoe UI", size=9, weight="bold")
+        except Exception:
+            return
+        bounds = {
+            "status": (88, 165),
+            "name": (200, 560),
+            "kind": (92, 150),
+            "version": (80, 150),
+            "installed": (104, 132),
+            "page": (106, 114),
+        }
+        col_idx = {"status": 0, "name": 1, "kind": 2, "version": 3, "installed": 4, "page": 5}
+        rows = [self.tree.item(iid, "values") for iid in self.tree.get_children("")]
+        desired: dict[str, int] = {}
+        for col, (lo, hi) in bounds.items():
+            max_w = hdr_font.measure(str(self.tree.heading(col, "text") or "")) + 24
+            if col != "page":
+                idx = col_idx[col]
+                for vals in rows:
+                    if idx < len(vals):
+                        max_w = max(max_w, cell_font.measure(str(vals[idx])) + 20)
+            desired[col] = max(lo, min(max_w, hi))
+
+        avail = self.tree.winfo_width()
+        if avail >= 250:
+            avail -= 2  # widget border
+            total = sum(desired.values())
+            if total < avail:
+                # Spread the surplus proportionally (except the compact page
+                # column) so no one column hoards a big empty gap.
+                grow_cols = [c for c in bounds if c != "page"]
+                weight_sum = sum(desired[c] for c in grow_cols) or 1
+                surplus = avail - total
+                handed_out = 0
+                for c in grow_cols:
+                    add = int(surplus * desired[c] / weight_sum)
+                    desired[c] += add
+                    handed_out += add
+                desired["name"] += surplus - handed_out
+            elif total > avail:
+                overflow = total - avail
+                shrink = min(overflow, desired["name"] - bounds["name"][0])
+                desired["name"] -= shrink
+                overflow -= shrink
+                if overflow > 0:
+                    shrink_cols = [c for c in ("status", "kind", "version", "installed") if desired[c] > bounds[c][0]]
+                    room = sum(desired[c] - bounds[c][0] for c in shrink_cols)
+                    if room > 0:
+                        for c in shrink_cols:
+                            cut = min(int(overflow * (desired[c] - bounds[c][0]) / room), desired[c] - bounds[c][0])
+                            desired[c] -= cut
+
+        for col, w in desired.items():
+            if int(self.tree.column(col, "width")) != w:
+                self.tree.column(col, width=w)
+
+    def _sync_page_buttons(self):
+        if not hasattr(self, "_page_btns"):
+            return
+        for btn in self._page_btns.values():
+            try:
+                btn.destroy()
+            except Exception:
+                pass
+        self._page_btns.clear()
+        for iid in self.tree.get_children(""):
+            try:
+                m = self.visible_mods[int(iid)]
+            except (ValueError, IndexError):
+                continue
+            if m.get("misplaced"):
+                continue
+            bbox = self.tree.bbox(iid, "page")
+            if not bbox:
+                continue
+            bx, by, bw, bh = bbox
+            if bw < 36 or bh < 14:
+                continue
+            has_url = bool(m.get("url"))
+            btn = tk.Button(
+                self.tree,
+                text="Open Page ↗" if has_url else "Add URL…",
+                command=(lambda url=m["url"]: self._open_mod_url(url)) if has_url else (lambda mod=m: self.edit_mod_info(mod, focus_field="url")),
+                bg=ACCENT if has_url else CARD,
+                fg=FG if has_url else MUTED,
+                activebackground=ACCENT if has_url else PANEL,
+                activeforeground=FG,
+                font=("Segoe UI", 8, "bold" if has_url else "normal"),
+                relief="raised",
+                bd=1,
+                cursor="hand2",
+                padx=6,
+                pady=0,
+            )
+            btn_w = min(max(bw - 8, 40), 90)
+            btn_h = min(max(bh - 8, 14), 18)
+            btn.place(x=bx + (bw - btn_w) // 2, y=by + max((bh - btn_h) // 2, 1), width=btn_w, height=btn_h)
+            self._page_btns[iid] = btn
+
     def toggle_sort(self, col: str):
         if self.sort_col == col:
             self.sort_asc = not self.sort_asc
         else:
             self.sort_col = col
-            self.sort_asc = True
-        titles = {"status": "Status", "name": "Mod File", "kind": "Type", "version": "Version", "size": "Size"}
+            self.sort_asc = False if col == "installed" else True
+        titles = {"status": "Status", "name": "Mod File", "kind": "Type", "version": "Version", "installed": "Installed"}
         arrow = "▲" if self.sort_asc else "▼"
         for k, label in titles.items():
             text = f"{label} {arrow}" if k == col else label
@@ -4788,6 +5108,51 @@ class ModManagerApp(tk.Tk):
                 subprocess.Popen(["explorer", str(target)])
 
 
+def _acquire_single_instance():
+    """Ensure only one instance of VISE Mod Studio runs at a time on Windows.
+
+    Returns the mutex handle if this is the first instance, or None if another
+    instance is already running (after bringing its window to the front).
+    """
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        mutex = kernel32.CreateMutexW(None, False, "Local\\VISE_Mod_Studio_SingleInstance")
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            if mutex:
+                kernel32.CloseHandle(mutex)
+            # Bring existing VISE Mod Studio window to the foreground
+            found = []
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+            def _cb(hwnd, _lp):
+                if user32.IsWindowVisible(hwnd):
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if length > 0:
+                        buf = ctypes.create_unicode_buffer(length + 1)
+                        user32.GetWindowTextW(hwnd, buf, length + 1)
+                        if buf.value.startswith("VISE Mod Studio"):
+                            found.append(hwnd)
+                            return False
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            if found:
+                user32.ShowWindow(found[0], 9)  # SW_RESTORE
+                user32.SetForegroundWindow(found[0])
+            return None
+        return mutex
+    except Exception:
+        return True
+
+
 if __name__ == "__main__":
+    _instance_mutex = _acquire_single_instance()
+    if _instance_mutex is None:
+        sys.exit(0)
     app = ModManagerApp()
+    app._instance_mutex = _instance_mutex
     app.mainloop()
