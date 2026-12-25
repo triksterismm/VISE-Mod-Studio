@@ -59,9 +59,9 @@ Built as a single Python file using only the standard library (`tkinter`).
 
 ## Quick Start
 
-1. Download **`VISE-Mod-Studio-win64.zip`** from the [latest release](https://github.com/triksterismm/VISE-Mod-Studio/releases/latest) and extract the folder anywhere you like.
-2. Run **`VISE Mod Studio.exe`**.
-   - *Or run from source:* download **`VISE-Mod-Studio-v1.0.3-source.zip`** and double-click **`vise_mod_studio.pyw`** (Python 3.10+, standard library only).
+1. Download **`VISE-Mod-Studio-v1.0.4-win64.zip`** from the [latest release](https://github.com/triksterismm/VISE-Mod-Studio/releases/latest) and extract the **entire** folder anywhere you like.
+2. Run **`VISE Mod Studio.exe`** — **keep the `_internal` folder in the same folder as `VISE Mod Studio.exe`** (the app needs `_internal` next to the `.exe` to run; create a shortcut if you want it on your Desktop).
+   - *Or run from source:* download **`VISE-Mod-Studio-v1.0.4-source.zip`** and double-click **`vise_mod_studio.pyw`** (Python 3.10+, standard library only).
 3. Follow the **First-Time Setup** window to select your LMB or VODKA folder.
 
 > Close the game before enabling, disabling, uninstalling, or restoring mod files — VISE Mod Studio will warn you if it detects the game is still running.

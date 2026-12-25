@@ -18,3 +18,7 @@
 - Columns auto-size to their content.
 - Darker scrollbars.
 - Only one copy of VISE Mod Studio can be open at a time.
+
+**Install**
+
+Download **`VISE-Mod-Studio-v1.0.4-win64.zip`**, extract the entire folder, and run **`VISE Mod Studio.exe`**. Keep the **`_internal`** folder next to `VISE Mod Studio.exe` (do not move the `.exe` out on its own).
