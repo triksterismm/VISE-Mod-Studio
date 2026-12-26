@@ -11,6 +11,11 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
+import urllib.parse
+import urllib.error
+import urllib.request
 import webbrowser
 import zipfile
 from datetime import datetime
@@ -18,7 +23,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-APP_VERSION = "1.04"
+APP_VERSION = "1.05"
 DETAIL_HINT = "Select one or more mods (Ctrl/Shift). Double-click a mod to edit its info. Drag mod files onto the window to install."
 GAME_POLL_MS = 4000
 
@@ -41,7 +46,13 @@ ARCHIVE_DOC_RE = re.compile(
     r"^(?:readme|license|licence|copying|notice|third[-_]?party|changelog|changes|credits|authors|sha256sums|checksums)(?:[._-].*)?$|\.md$",
     re.IGNORECASE,
 )
-ARCHIVE_JUNK_DIRS = {"installer", "installers", "source", "src", "docs", "doc", "licenses", "licence", ".git", ".github", "__pycache__"}
+ARCHIVE_DOC_STEM_RE = re.compile(
+    r"^(?:readme.*|readmefirst|pleaseread.*|license.*|licence.*|.*license|.*licence|"
+    r"copying|notice|thirdparty.*|changelog|changes|credits|authors|"
+    r"sha256sums|checksums|instructions?|howtoinstall|installnotes?|ofl)$",
+    re.IGNORECASE,
+)
+ARCHIVE_JUNK_DIRS = {"installer", "installers", "source", "src", "docs", "doc", "about", "licenses", "licence", ".git", ".github", "__pycache__"}
 ARCHIVE_INSTALLER_EXTS = {".bat", ".cmd", ".ps1", ".sh"}
 ARCHIVE_INSTALLER_EXE_RE = re.compile(r"(?:setup|install|uninstall)", re.IGNORECASE)
 ARCHIVE_SETUP_EXE_RE = re.compile(r"(?:setup|install)", re.IGNORECASE)
@@ -84,6 +95,34 @@ GREEN = "#4cc287"
 AMBER = "#f0a840"
 RED = "#f06a62"
 CYAN = "#3fc3d1"
+
+
+def _bind_tooltip(widget, text: str) -> None:
+    tip: dict[str, tk.Toplevel | None] = {"win": None}
+
+    def show(_event=None):
+        if tip["win"] is not None:
+            return
+        win = tk.Toplevel(widget)
+        win.wm_overrideredirect(True)
+        win.configure(bg=EDGE)
+        tk.Label(
+            win, text=text, bg=CARD, fg=FG, font=("Segoe UI", 8),
+            padx=8, pady=4, justify="left", wraplength=280
+        ).pack(padx=1, pady=1)
+        x = widget.winfo_rootx()
+        y = widget.winfo_rooty() + widget.winfo_height() + 6
+        win.geometry(f"+{x}+{y}")
+        tip["win"] = win
+
+    def hide(_event=None):
+        win = tip["win"]
+        tip["win"] = None
+        if win is not None:
+            win.destroy()
+
+    widget.bind("<Enter>", show)
+    widget.bind("<Leave>", hide)
 
 
 def load_config() -> dict:
@@ -529,6 +568,380 @@ def read_pe_version(path: Path) -> str:
     return _cached_file_value(path, "pe", _compute_pe_version)
 
 
+_GITHUB_REPO_RE = re.compile(r"https?://(?:www\.)?github\.com/([^/]+)/([^/#?]+)", re.IGNORECASE)
+_GITEA_REPO_RE = re.compile(r"https?://git\.gtahub\.st/([^/]+)/([^/#?]+)", re.IGNORECASE)
+
+
+def mod_version_key(ver: str) -> tuple[int, ...] | None:
+    """Return a comparable version key, or None when the value is not a normal version."""
+    text = (ver or "").strip().lstrip("vV").strip(".")
+    if not text or "/" in text:
+        return None
+    text = text.replace("-", ".")
+    parts = [p for p in text.split(".") if p != ""]
+    nums: list[int] = []
+    for part in parts:
+        digits = "".join(ch for ch in part if ch.isdigit())
+        if not digits:
+            return None
+        nums.append(int(digits))
+    if not nums:
+        return None
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums[:4])
+
+
+def _http_json(url: str, timeout: float = 10.0) -> tuple[dict | None, str]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"VISE-Mod-Studio/{APP_VERSION}",
+            "Accept": "application/vnd.github+json, application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429):
+            return None, "rate limited"
+        return None, "Could not reach the mod page"
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
+        return None, "Could not reach the mod page"
+    return (data if isinstance(data, dict) else None), ""
+
+
+def fetch_latest_mod_release(page_url: str) -> dict:
+    """Look up the latest published version for a saved mod page URL."""
+    url = (page_url or "").strip()
+    if not url:
+        return {"ok": False, "reason": "No mod page saved"}
+    gh = _GITHUB_REPO_RE.search(url)
+    if gh:
+        owner, repo = gh.group(1), gh.group(2).removesuffix(".git")
+        api = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+        data, err = _http_json(api)
+        if not data:
+            return {"ok": False, "reason": err or "Could not reach the mod page", "page_url": url, "rate_limited": err == "rate limited"}
+        version = str(data.get("tag_name") or data.get("name") or "").strip()
+        page = str(data.get("html_url") or url).strip()
+        if not version:
+            return {"ok": False, "reason": "Page has no readable version", "page_url": page}
+        return {"ok": True, "version": version, "page_url": page, "source": "github"}
+    gitea = _GITEA_REPO_RE.search(url)
+    if gitea:
+        owner, repo = gitea.group(1), gitea.group(2).removesuffix(".git")
+        api = f"https://git.gtahub.st/api/v1/repos/{owner}/{repo}/releases/latest"
+        data, err = _http_json(api)
+        if not data:
+            return {"ok": False, "reason": err or "Could not reach the mod page", "page_url": url, "rate_limited": err == "rate limited"}
+        version = str(data.get("tag_name") or data.get("name") or "").strip()
+        page = str(data.get("html_url") or url).strip()
+        if not version:
+            return {"ok": False, "reason": "Page has no readable version", "page_url": page}
+        return {"ok": True, "version": version, "page_url": page, "source": "gitea"}
+    return {"ok": False, "reason": "Page has no readable version", "page_url": url}
+
+
+def check_installed_mod_updates(mods: list[dict]) -> dict:
+    """Check unique installed mods for newer releases. One request per mod page."""
+    groups: dict[str, dict] = {}
+    for mod in mods:
+        name = str(mod.get("display_name") or mod.get("name") or "").strip()
+        url = str(mod.get("url") or "").strip()
+        version = str(mod.get("version") or "").strip()
+        key = url.lower() if url else f"name:{name.lower()}"
+        group = groups.get(key)
+        if group is None:
+            groups[key] = {"name": name, "url": url, "version": version, "files": [mod.get("name", "")]}
+        else:
+            group["files"].append(mod.get("name", ""))
+            current_key = mod_version_key(group["version"])
+            incoming_key = mod_version_key(version)
+            if incoming_key and (current_key is None or incoming_key > current_key):
+                group["version"] = version
+            elif version and not group["version"]:
+                group["version"] = version
+            if name and not group["name"]:
+                group["name"] = name
+
+    updates: list[dict] = []
+    unchecked: list[dict] = []
+    current = 0
+    github_limited = False
+    gitea_limited = False
+    for group in groups.values():
+        if not group["url"]:
+            unchecked.append({**group, "reason": "No mod page saved"})
+            continue
+        is_github = bool(_GITHUB_REPO_RE.search(group["url"]))
+        is_gitea = bool(_GITEA_REPO_RE.search(group["url"]))
+        if (is_github and github_limited) or (is_gitea and gitea_limited):
+            unchecked.append({**group, "reason": "Could not reach the mod page", "page_url": group["url"]})
+            continue
+        latest = fetch_latest_mod_release(group["url"])
+        if latest.get("rate_limited"):
+            if is_github:
+                github_limited = True
+            elif is_gitea:
+                gitea_limited = True
+        if not latest.get("ok"):
+            reason = latest.get("reason") or "Could not reach the mod page"
+            if reason == "rate limited":
+                reason = "Could not reach the mod page"
+            unchecked.append({**group, "reason": reason, "page_url": latest.get("page_url") or group["url"]})
+            continue
+        remote = str(latest.get("version") or "")
+        installed_key = mod_version_key(group["version"])
+        remote_key = mod_version_key(remote)
+        page = latest.get("page_url") or group["url"]
+        if installed_key and remote_key and remote_key > installed_key:
+            updates.append({
+                "name": group["name"],
+                "installed": group["version"],
+                "latest": remote,
+                "page_url": page,
+                "url": group["url"],
+                "files": list(group["files"]),
+            })
+        elif not installed_key and remote_key:
+            unchecked.append({
+                **group,
+                "reason": f"Latest is {normalize_version(remote)}, installed version is unknown",
+                "page_url": page,
+            })
+        else:
+            current += 1
+    updates.sort(key=lambda item: item["name"].lower())
+    unchecked.sort(key=lambda item: item["name"].lower())
+    return {
+        "updates": updates,
+        "unchecked": unchecked,
+        "current": current,
+        "checked": len(groups),
+        "rate_limited": github_limited or gitea_limited,
+    }
+
+
+STUDIO_REPO = "triksterismm/VISE-Mod-Studio"
+STUDIO_RELEASE_API = f"https://api.github.com/repos/{STUDIO_REPO}/releases/latest"
+_STUDIO_DOWNLOAD_RE = re.compile(
+    rf"^https://github\.com/{re.escape(STUDIO_REPO)}/releases/download/[^/]+/[^/?#]+$",
+    re.IGNORECASE,
+)
+_STUDIO_DOWNLOAD_HOSTS = {
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+}
+
+
+def studio_version_key(ver: str) -> tuple[int, ...] | None:
+    """Compare studio versions. The app stores 1.05 for v1.0.5 and 1.10 for v1.1.0."""
+    text = (ver or "").strip().lstrip("vV").strip()
+    short = re.fullmatch(r"(\d+)\.(\d)(\d)", text)
+    if short:
+        return (int(short.group(1)), int(short.group(2)), int(short.group(3)))
+    return mod_version_key(text)
+
+
+def _studio_download_url_ok(url: str) -> bool:
+    return bool(_STUDIO_DOWNLOAD_RE.match((url or "").strip()))
+
+
+def fetch_latest_studio_release() -> dict:
+    """Look up the latest VISE Mod Studio GitHub release."""
+    data, err = _http_json(STUDIO_RELEASE_API)
+    if not data:
+        return {
+            "ok": False,
+            "reason": "GitHub is limiting update checks for now" if err == "rate limited" else "Could not check for a VISE Mod Studio update",
+            "rate_limited": err == "rate limited",
+        }
+    version = str(data.get("tag_name") or data.get("name") or "").strip()
+    page = str(data.get("html_url") or f"https://github.com/{STUDIO_REPO}/releases/latest").strip()
+    zip_name = ""
+    zip_url = ""
+    sums_url = ""
+    for asset in data.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "").strip()
+        if not _studio_download_url_ok(url):
+            continue
+        if name == "SHA256SUMS.txt":
+            sums_url = url
+        elif name.lower().startswith("vise-mod-studio-") and name.lower().endswith("-win64.zip"):
+            zip_name = name
+            zip_url = url
+    if not version:
+        return {"ok": False, "reason": "The latest release has no readable version", "page_url": page}
+    local_key = studio_version_key(APP_VERSION)
+    remote_key = studio_version_key(version)
+    newer = bool(local_key and remote_key and remote_key > local_key)
+    return {
+        "ok": True,
+        "version": version,
+        "page_url": page,
+        "newer": newer,
+        "zip_name": zip_name,
+        "zip_url": zip_url,
+        "sums_url": sums_url,
+    }
+
+
+def _sha256_for_download(sums_text: str, filename: str) -> str:
+    for line in (sums_text or "").splitlines():
+        if filename not in line:
+            continue
+        match = re.search(r"\b([A-Fa-f0-9]{64})\b", line)
+        if match:
+            return match.group(1).lower()
+    return ""
+
+
+def _download_studio_file(url: str, dest: Path, progress=None) -> None:
+    if not _studio_download_url_ok(url):
+        raise ValueError("The update download link is not from the VISE Mod Studio release.")
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"VISE-Mod-Studio/{APP_VERSION}",
+            "Accept": "application/octet-stream",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        final_host = urllib.parse.urlparse(resp.geturl()).hostname or ""
+        if final_host.lower() not in _STUDIO_DOWNLOAD_HOSTS and not final_host.lower().endswith(".githubusercontent.com"):
+            raise ValueError("The update download was redirected to an unexpected site.")
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        with dest.open("wb") as out:
+            while True:
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                if progress:
+                    progress(done, total)
+
+
+def _safe_extract_zip(zip_path: Path, dest: Path) -> None:
+    dest = dest.resolve()
+    with zipfile.ZipFile(zip_path) as zf:
+        for info in zf.infolist():
+            target = (dest / info.filename).resolve()
+            if target != dest and dest not in target.parents:
+                raise ValueError("The update package contains an unsafe path.")
+        zf.extractall(dest)
+
+
+def stage_studio_update(release: dict, progress=None) -> Path:
+    """Download, verify, and unpack the win64 release. Returns the folder with the new exe."""
+    zip_url = str(release.get("zip_url") or "")
+    zip_name = str(release.get("zip_name") or "")
+    sums_url = str(release.get("sums_url") or "")
+    if not zip_url or not zip_name or not sums_url:
+        raise ValueError("The latest release is missing the Windows download or its checksum.")
+    work = Path(tempfile.mkdtemp(prefix="vise-studio-update-"))
+    zip_path = work / zip_name
+    sums_path = work / "SHA256SUMS.txt"
+    try:
+        _download_studio_file(sums_url, sums_path)
+        expected = _sha256_for_download(sums_path.read_text(encoding="utf-8", errors="replace"), zip_name)
+        if not expected:
+            raise ValueError("The release checksum file does not list the Windows download.")
+        _download_studio_file(zip_url, zip_path, progress=progress)
+        digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+        if digest != expected:
+            raise ValueError("The downloaded update did not match the published checksum.")
+        unpacked = work / "unpacked"
+        unpacked.mkdir()
+        _safe_extract_zip(zip_path, unpacked)
+        exe_name = "VISE Mod Studio.exe"
+        if (unpacked / exe_name).is_file() and (unpacked / "_internal").is_dir():
+            return unpacked
+        for child in unpacked.iterdir():
+            if child.is_dir() and (child / exe_name).is_file() and (child / "_internal").is_dir():
+                return child
+        raise ValueError("The update package is missing VISE Mod Studio.exe or the _internal folder.")
+    except Exception:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+
+
+def launch_studio_update_helper(staged_dir: Path) -> None:
+    """Replace this app after it exits, then start the new version. config.json is left in place."""
+    if not getattr(sys, "frozen", False):
+        raise RuntimeError("The automatic update can install only the packaged Windows app.")
+    dest = APP_DIR
+    probe = dest / ".vise-update-write-test"
+    try:
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as exc:
+        raise RuntimeError("This folder cannot be updated. Move VISE Mod Studio to a folder you can write to.") from exc
+    helper = Path(tempfile.gettempdir()) / f"vise-studio-update-{os.getpid()}.ps1"
+    helper.write_text(
+        "\n".join([
+            "param([int]$AppPid, [string]$Source, [string]$Dest, [string]$ExeName)",
+            "$ErrorActionPreference = 'Stop'",
+            "$deadline = (Get-Date).AddSeconds(90)",
+            "while ((Get-Process -Id $AppPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {",
+            "  Start-Sleep -Milliseconds 250",
+            "}",
+            "Start-Sleep -Milliseconds 800",
+            "$internal = Join-Path $Dest '_internal'",
+            "$backup = Join-Path $Dest '_internal.update-old'",
+            "$newInternal = Join-Path $Source '_internal'",
+            "$newExe = Join-Path $Source $ExeName",
+            "$destExe = Join-Path $Dest $ExeName",
+            "try {",
+            "  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }",
+            "  if (Test-Path -LiteralPath $internal) { Rename-Item -LiteralPath $internal -NewName '_internal.update-old' }",
+            "  Copy-Item -LiteralPath $newInternal -Destination $internal -Recurse -Force",
+            "  Copy-Item -LiteralPath $newExe -Destination $destExe -Force",
+            "  if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }",
+            "} catch {",
+            "  if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $internal)) {",
+            "    Rename-Item -LiteralPath $backup -NewName '_internal'",
+            "  }",
+            "  exit 1",
+            "}",
+            "$root = $Source",
+            "while ($root -and -not ([IO.Path]::GetFileName($root).StartsWith('vise-studio-update-'))) {",
+            "  $parent = Split-Path -Parent $root",
+            "  if (-not $parent -or $parent -eq $root) { break }",
+            "  $root = $parent",
+            "}",
+            "if ($root -and ([IO.Path]::GetFileName($root).StartsWith('vise-studio-update-'))) {",
+            "  Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue",
+            "}",
+            "Start-Process -FilePath $destExe -WorkingDirectory $Dest",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    flags = 0
+    if sys.platform == "win32":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    subprocess.Popen(
+        [
+            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+            "-File", str(helper),
+            "-AppPid", str(os.getpid()),
+            "-Source", str(staged_dir),
+            "-Dest", str(dest),
+            "-ExeName", "VISE Mod Studio.exe",
+        ],
+        close_fds=True,
+        creationflags=flags,
+    )
+
+
 def version_sort_key(ver: str) -> tuple:
     """Natural sort key so v1.10.0 sorts after v1.9.0 and pre-releases sort before releases."""
     s = (ver or "").strip().lstrip("vV")
@@ -540,15 +953,120 @@ def version_sort_key(ver: str) -> tuple:
 
 
 def read_luau_header_version(text: str) -> str:
-    """Check first 25 lines of a .luau script for a version comment."""
-    for raw in text.splitlines()[:25]:
+    """Check the start of a .luau script for a version comment or VERSION value."""
+    lines = text.splitlines()[:40]
+    comment_lines = 0
+    for raw in lines:
         line = raw.strip()
-        if not line.startswith("--"):
+        if line.startswith("--"):
+            comment_lines += 1
+            m = re.search(r"@?version\s*[:=]\s*['\"]?v?(\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?)", line, re.IGNORECASE)
+            if m:
+                return normalize_version(m.group(1))
+            # Title comments such as "-- Nosee Ink 0.3.3: ..."
+            if comment_lines <= 3:
+                m = re.search(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b", line)
+                if m:
+                    return normalize_version(m.group(1))
             continue
-        m = re.search(r"@?version\s*[:=]\s*['\"]?v?(\d+\.\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?)", line, re.IGNORECASE)
+        m = re.search(r"\bVERSION\s*=\s*['\"]v?(\d+\.\d+(?:\.\d+)*)['\"]", line)
         if m:
             return normalize_version(m.group(1))
     return ""
+
+
+def _camel_words(stem: str) -> str:
+    text = re.sub(r"^\d+[-_]", "", stem or "")
+    text = text.replace("_", " ").replace("-", " ")
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def read_embedded_mod_version(path: Path) -> str:
+    """Read a version written next to the mod name inside an .asi or .dll."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return ""
+    if size <= 0 or size > 16 * 1024 * 1024:
+        return ""
+    words = _camel_words(path.stem)
+    parts = [re.escape(part) for part in words.split() if part]
+    if not parts or len(words) < 4:
+        return ""
+    try:
+        text = path.read_bytes().decode("latin1", errors="ignore")
+    except OSError:
+        return ""
+    name_re = r"[\s_\-]*".join(parts)
+    pattern = re.compile(
+        name_re + r"(?:[\s\x00:_\-]*(?:version)?)[\s\x00:_\-vV]*(\d+\.\d+(?:\.\d+){0,2})",
+        re.IGNORECASE,
+    )
+    found: list[str] = []
+    for match in pattern.finditer(text):
+        version = match.group(1)
+        if version not in found:
+            found.append(version)
+    if len(found) == 1:
+        return normalize_version(found[0])
+    return ""
+
+
+def _mod_file_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
+def cache_entry_is_stale(entry: dict | None, path: Path, cache_mtime_ns: int = 0) -> bool:
+    """True when a saved version belongs to a previous copy of this mod file."""
+    if not isinstance(entry, dict):
+        return False
+    stamp = _mod_file_stamp(path)
+    if stamp is None:
+        return False
+    size, mtime_ns = stamp
+    if "file_size" in entry and "file_mtime_ns" in entry:
+        try:
+            return int(entry["file_size"]) != size or int(entry["file_mtime_ns"]) != mtime_ns
+        except (TypeError, ValueError):
+            return True
+    return bool(cache_mtime_ns and mtime_ns > cache_mtime_ns)
+
+
+def stamp_cache_entry(entry: dict, path: Path) -> None:
+    stamp = _mod_file_stamp(path)
+    if stamp is None:
+        return
+    entry["file_size"], entry["file_mtime_ns"] = stamp
+
+
+def versions_cache_mtime_ns(runner_dir: Path) -> int:
+    path = runner_dir / VERSIONS_FILE_NAME
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def find_installed_mod_path(runner_dir: Path, mod_name: str) -> Path | None:
+    root = get_mod_root(runner_dir)
+    folders = (
+        root / "plugins",
+        root / "mods",
+        root / "scripts",
+        root / "plugins" / ".disabled",
+        root / "mods" / ".disabled",
+        root / "scripts" / ".disabled",
+    )
+    for folder in folders:
+        candidate = folder / mod_name
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def load_mod_versions_cache(runner_dir: Path) -> dict:
@@ -578,17 +1096,24 @@ def detect_mod_version(
     mod: dict,
     vise_ver: str = "",
     versions_cache: dict | None = None,
+    cache_mtime_ns: int = 0,
 ) -> tuple[str, str]:
     """Return (version, source) for an installed mod using tiered detection."""
     key = mod["name"].lower()
     cache_entry = (versions_cache or {}).get(key)
-    if isinstance(cache_entry, dict) and cache_entry.get("source") == "manual" and cache_entry.get("version"):
+    main_path: Path = mod["main"]
+    stale_cache = cache_entry_is_stale(cache_entry if isinstance(cache_entry, dict) else None, main_path, cache_mtime_ns)
+    if (
+        not stale_cache
+        and isinstance(cache_entry, dict)
+        and cache_entry.get("source") == "manual"
+        and cache_entry.get("version")
+    ):
         return normalize_version(str(cache_entry["version"])), "manual"
 
     if mod.get("core") and vise_ver:
         return normalize_version(vise_ver), "vise-bundle.json"
 
-    main_path: Path = mod["main"]
     ext = main_path.suffix.lower()
 
     # 1. PE header for .asi / .dll
@@ -670,8 +1195,14 @@ def detect_mod_version(
         except OSError:
             pass
 
-    # 5. Cached version from zip filename / install manifest
-    if isinstance(cache_entry, dict) and cache_entry.get("version"):
+    # 5. Version text stored beside the mod name inside the plugin
+    if ext in {".asi", ".dll"}:
+        embedded = read_embedded_mod_version(main_path)
+        if embedded:
+            return embedded, "mod file"
+
+    # 6. Cached version from zip filename / install manifest, unless the file changed
+    if not stale_cache and isinstance(cache_entry, dict) and cache_entry.get("version"):
         return normalize_version(str(cache_entry["version"])), str(cache_entry.get("source") or "cache")
 
     return "", ""
@@ -941,6 +1472,7 @@ def scan_mods(lmb_dir: Path) -> list[dict]:
     bin_dir = get_mod_root(lmb_dir)
     vise_ver = read_vise_version(lmb_dir)
     versions_cache = load_mod_versions_cache(lmb_dir)
+    cache_mtime_ns = versions_cache_mtime_ns(lmb_dir)
     mods: list[dict] = []
 
     def add_group(folder: Path, ext: str, kind: str, disabled_folder: Path, skip_core: set[str] | None = None):
@@ -964,7 +1496,7 @@ def scan_mods(lmb_dir: Path) -> list[dict]:
                         "disabled_dir": disabled_folder,
                         "size": total,
                     }
-                    ver, ver_src = detect_mod_version(m, vise_ver, versions_cache)
+                    ver, ver_src = detect_mod_version(m, vise_ver, versions_cache, cache_mtime_ns)
                     m["version"] = ver
                     m["version_source"] = ver_src
                     ce = versions_cache.get(f.name.lower())
@@ -1000,7 +1532,7 @@ def scan_mods(lmb_dir: Path) -> list[dict]:
                         "disabled_dir": disabled_folder,
                         "size": total,
                     }
-                    ver, ver_src = detect_mod_version(m, vise_ver, versions_cache)
+                    ver, ver_src = detect_mod_version(m, vise_ver, versions_cache, cache_mtime_ns)
                     m["version"] = ver
                     m["version_source"] = ver_src
                     ce = versions_cache.get(f.name.lower())
@@ -1017,7 +1549,94 @@ def scan_mods(lmb_dir: Path) -> list[dict]:
     add_group(bin_dir / "plugins", ".asi", "Plugin (.asi)", bin_dir / "plugins" / ".disabled", CORE_PLUGINS)
     add_group(bin_dir / "mods", ".dll", "Native (.dll)", bin_dir / "mods" / ".disabled")
     add_group(bin_dir / "scripts", ".luau", "Script (.luau)", bin_dir / "scripts" / ".disabled")
+    reconcile_mod_version_cache(lmb_dir, mods, versions_cache, cache_mtime_ns)
     return mods
+
+
+def _highest_version(versions: list[str]) -> str:
+    best = ""
+    best_key = None
+    for version in versions:
+        key = mod_version_key(version)
+        if key is None:
+            continue
+        if best_key is None or key > best_key:
+            best_key = key
+            best = version
+    return best
+
+
+def reconcile_mod_version_cache(
+    runner_dir: Path,
+    mods: list[dict],
+    versions_cache: dict,
+    cache_mtime_ns: int,
+) -> None:
+    """Refresh saved versions after a mod file changes, and keep shared mod pages in sync."""
+    dirty = False
+    for mod in mods:
+        key = str(mod.get("name") or "").lower()
+        if not key:
+            continue
+        entry = dict(versions_cache.get(key)) if isinstance(versions_cache.get(key), dict) else {}
+        path = mod.get("main")
+        if not isinstance(path, Path):
+            continue
+        stale = cache_entry_is_stale(entry or None, path, cache_mtime_ns)
+        detected = str(mod.get("version") or "").strip()
+        source = str(mod.get("version_source") or "").strip()
+        if stale:
+            if detected:
+                entry["version"] = normalize_version(detected)
+                entry["source"] = source or "mod file"
+            else:
+                entry.pop("version", None)
+                entry.pop("source", None)
+            stamp_cache_entry(entry, path)
+            if entry:
+                versions_cache[key] = entry
+            elif key in versions_cache:
+                versions_cache.pop(key, None)
+            dirty = True
+        elif entry and ("file_size" not in entry or "file_mtime_ns" not in entry):
+            stamp_cache_entry(entry, path)
+            versions_cache[key] = entry
+            dirty = True
+
+    groups: dict[str, list[dict]] = {}
+    for mod in mods:
+        url = str(mod.get("url") or "").strip().lower()
+        if url:
+            groups.setdefault(url, []).append(mod)
+    for group in groups.values():
+        best = _highest_version([str(mod.get("version") or "") for mod in group])
+        best_key = mod_version_key(best)
+        if not best or best_key is None:
+            continue
+        for mod in group:
+            current_key = mod_version_key(str(mod.get("version") or ""))
+            if current_key is not None and current_key >= best_key:
+                continue
+            if current_key is None and mod.get("version"):
+                continue
+            source = str(mod.get("version_source") or "")
+            if source in {"PE header", "mod file"} or source.endswith((".luau", ".log", ".txt", ".json")):
+                continue
+            mod["version"] = normalize_version(best)
+            mod["version_source"] = "mod page"
+            key = str(mod.get("name") or "").lower()
+            entry = dict(versions_cache.get(key)) if isinstance(versions_cache.get(key), dict) else {}
+            entry["version"] = mod["version"]
+            if entry.get("source") != "manual":
+                entry["source"] = "mod page"
+            path = mod.get("main")
+            if isinstance(path, Path):
+                stamp_cache_entry(entry, path)
+            versions_cache[key] = entry
+            dirty = True
+
+    if dirty:
+        save_mod_versions_cache(runner_dir, versions_cache)
 
 
 def canonical_mod_key(filename: str) -> tuple[str, str]:
@@ -1281,6 +1900,27 @@ def run_health_checks(
     return results
 
 
+def _archive_junk_dir(segment: str) -> bool:
+    name = (segment or "").lower()
+    if name in ARCHIVE_JUNK_DIRS:
+        return True
+    return "license" in name or "licence" in name
+
+
+def _is_archive_doc(filename: str) -> bool:
+    """True for readmes, licenses, and similar docs, including names like 'READ ME FIRST.txt'."""
+    name = Path(filename).name
+    ext = Path(name).suffix.lower()
+    if ext == ".md":
+        return True
+    if ext not in ARCHIVE_DOC_EXTS and ext != "":
+        return False
+    if ARCHIVE_DOC_RE.search(name):
+        return True
+    key = re.sub(r"[^a-z0-9]+", "", Path(name).stem.lower())
+    return bool(key and ARCHIVE_DOC_STEM_RE.match(key))
+
+
 def _plan_entries_install(
     entries: list[tuple[str | Path, list[str]]],
     lmb_dir: Path,
@@ -1347,13 +1987,27 @@ def _plan_entries_install(
 
     # Same-stem companions (e.g. helper.json next to helper.dll) follow their binary's folder
     stem_dirs: dict[str, Path] = {}
+    mod_stems: set[str] = set()
     for _, parts in entries:
+        binary_ext = Path(parts[-1]).suffix.lower()
+        if binary_ext not in MOD_EXTS:
+            continue
+        stem = Path(parts[-1]).stem.lower()
+        mod_stems.add(stem)
+        mod_stems.add(stem.replace("_", "-"))
+        mod_stems.add(stem.replace("-", "_"))
         if len(parts) != 1:
             continue
-        binary_ext = Path(parts[-1]).suffix.lower()
         binary_dir = {".asi": bin_dir / "plugins", ".dll": bin_dir / "mods", ".luau": bin_dir / "scripts"}.get(binary_ext)
         if binary_dir is not None:
-            stem_dirs.setdefault(Path(parts[-1]).stem.lower(), binary_dir)
+            stem_dirs.setdefault(stem, binary_dir)
+
+    def _is_mod_companion_name(fname: str) -> bool:
+        stem = Path(fname).stem.lower()
+        for mod_stem in mod_stems:
+            if stem == mod_stem or stem.startswith(mod_stem + "_") or stem.startswith(mod_stem + "-") or stem.startswith(mod_stem + "."):
+                return True
+        return False
 
     for raw, parts in entries:
         p0 = parts[0].lower()
@@ -1361,8 +2015,8 @@ def _plan_entries_install(
         ext = Path(fname).suffix.lower()
         rel_disp = "/".join(parts)
 
-        # Skip non-mod folders (installer/, source/, docs/, licenses/, etc.)
-        if any(seg.lower() in ARCHIVE_JUNK_DIRS for seg in parts[:-1]):
+        # Skip non-mod folders (installer/, source/, docs/, about/, licenses/, etc.)
+        if any(_archive_junk_dir(seg) for seg in parts[:-1]):
             if skipped is not None:
                 skipped.append(rel_disp)
             continue
@@ -1373,8 +2027,20 @@ def _plan_entries_install(
                 skipped.append(rel_disp)
             continue
 
-        # Skip license, readme, changelog, third-party, and checksum files
-        if ext in ARCHIVE_DOC_EXTS and ARCHIVE_DOC_RE.search(fname):
+        # Skip license, readme, changelog, third-party, and checksum files.
+        # "READ ME FIRST.txt" counts as a readme even though the words are spaced.
+        if _is_archive_doc(fname):
+            if skipped is not None:
+                skipped.append(rel_disp)
+            continue
+
+        # Loose text notes at the archive root are docs unless they belong to a mod file.
+        # Nested data files, such as files/data/*.txt, are kept.
+        if (
+            ext in {".txt", ".rtf", ".html", ".pdf"}
+            and len(parts) == 1
+            and not _is_mod_companion_name(fname)
+        ):
             if skipped is not None:
                 skipped.append(rel_disp)
             continue
@@ -2885,6 +3551,10 @@ class InstallConfirmDialog(tk.Toplevel):
             bg=PANEL, fg=FG, insertbackground=FG, relief="flat",
             highlightthickness=1, highlightbackground=EDGE, font=("Segoe UI", 9),
         ).pack(side="left", fill="x", expand=True, padx=(6, 0), ipady=3)
+        tk.Label(
+            self, text="GitHub links work best for update checks.",
+            bg=BG, fg=MUTED, font=("Segoe UI", 8), anchor="w",
+        ).pack(fill="x", padx=16, pady=(0, 6))
 
         btns = tk.Frame(self, bg=BG)
         btns.pack(side="bottom", fill="x", padx=16, pady=(8, 12))
@@ -2978,6 +3648,115 @@ class InstallConfirmDialog(tk.Toplevel):
         self.destroy()
 
 
+class ModUpdatesDialog(tk.Toplevel):
+    """Show installed mods that have a newer release."""
+
+    def __init__(self, parent: "ModManagerApp", result: dict):
+        super().__init__(parent)
+        self.parent = parent
+        self.result = result
+        self.title("Mod Updates")
+        self.configure(bg=BG)
+        self.transient(parent)
+        self.geometry("760x460")
+        self.minsize(660, 360)
+
+        updates = result.get("updates") or []
+        unchecked = result.get("unchecked") or []
+        current = int(result.get("current") or 0)
+        title = "Updates available" if updates else "No mod updates found"
+        update_word = "update" if len(updates) == 1 else "updates"
+        mod_word = "mod" if current == 1 else "mods"
+        summary = (
+            f"{len(updates)} {update_word} found. "
+            f"{current} {mod_word} {'is' if current == 1 else 'are'} up to date. "
+            f"{len(unchecked)} could not be checked."
+        )
+        tk.Label(
+            self, text=title, bg=BG, fg=FG,
+            font=("Segoe UI Semibold", 13), anchor="w"
+        ).pack(fill="x", padx=18, pady=(16, 4))
+        tk.Label(
+            self, text=summary, bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w"
+        ).pack(fill="x", padx=18, pady=(0, 4))
+        tk.Label(
+            self,
+            text="Checks each saved GitHub mod page once. Large mod lists can take a little while.",
+            bg=BG, fg=MUTED, font=("Segoe UI", 8), anchor="w"
+        ).pack(fill="x", padx=18, pady=(0, 10))
+
+        btns = tk.Frame(self, bg=BG)
+        btns.pack(side="bottom", fill="x", padx=16, pady=(8, 14))
+        tk.Button(
+            btns, text="Close", bg=CARD, fg=FG, activebackground=CAP, activeforeground=FG,
+            relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9, "bold"),
+            padx=12, pady=6, cursor="hand2", command=self.destroy
+        ).pack(side="right")
+        tk.Button(
+            btns, text="Open Mod Page", bg=ACCENT, fg="#0b1020", activebackground=ACCENT,
+            relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9, "bold"),
+            padx=12, pady=6, cursor="hand2", command=self._open_selected
+        ).pack(side="right", padx=(0, 8))
+        if result.get("rate_limited"):
+            tk.Label(
+                self,
+                text="Update checks are being limited for now. Wait about an hour, then click Check Updates again. Mods already checked are listed above.",
+                bg=BG, fg=AMBER, font=("Segoe UI", 8), anchor="w", wraplength=700, justify="left"
+            ).pack(side="bottom", fill="x", padx=18, pady=(0, 4))
+
+        frame = tk.Frame(self, bg=BG)
+        frame.pack(fill="both", expand=True, padx=18)
+        self.tree = ttk.Treeview(frame, columns=("mod", "installed", "latest", "note"), show="headings", selectmode="browse")
+        self.tree.heading("mod", text="Mod")
+        self.tree.heading("installed", text="Installed")
+        self.tree.heading("latest", text="Latest")
+        self.tree.heading("note", text="Status")
+        self.tree.column("mod", width=220, anchor="w")
+        self.tree.column("installed", width=90, anchor="w")
+        self.tree.column("latest", width=90, anchor="w")
+        self.tree.column("note", width=300, anchor="w")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        self._rows: dict[str, str] = {}
+        for item in updates:
+            iid = self.tree.insert("", "end", values=(
+                item["name"],
+                item.get("installed") or "—",
+                normalize_version(item.get("latest") or ""),
+                "Update available",
+            ))
+            self._rows[iid] = item.get("page_url") or ""
+        for item in unchecked:
+            iid = self.tree.insert("", "end", values=(
+                item["name"],
+                item.get("version") or "—",
+                "—",
+                item.get("reason") or "Could not check",
+            ))
+            self._rows[iid] = item.get("page_url") or item.get("url") or ""
+
+        self.tree.bind("<Double-1>", lambda _e: self._open_selected())
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+
+        self.update_idletasks()
+        px = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
+        py = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{max(px, 20)}+{max(py, 20)}")
+        self.lift()
+
+    def _open_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        url = self._rows.get(sel[0], "")
+        if url:
+            webbrowser.open(url)
+
+
 class ModManagerApp(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -3007,6 +3786,7 @@ class ModManagerApp(tk.Tk):
 
         self.all_mods: list[dict] = []
         self.visible_mods: list[dict] = []
+        self.available_updates: dict[str, dict] = {}
         self.misplaced: list[tuple[Path, Path]] = []
         self.duplicates: list[dict] = []
         self.duplicate_paths: set[Path] = set()
@@ -3031,6 +3811,9 @@ class ModManagerApp(tk.Tk):
             self.state("zoomed")
         if not self.cfg.get("setup_done"):
             self.after(200, lambda: SetupDialog(self))
+        self.studio_release: dict | None = None
+        self._studio_update_running = False
+        self.after(1000, self._schedule_studio_update_check)
 
     def _on_close(self):
         if self.saved_lmb_dir:
@@ -3382,26 +4165,42 @@ class ModManagerApp(tk.Tk):
         # Header
         top = tk.Frame(self, bg=BG)
         top.pack(fill="x", padx=18, pady=(14, 8))
+        self._header_bar = top
 
         # Packed first so narrow windows clip the folder path instead of the action buttons
         btn_row = tk.Frame(top, bg=BG)
         btn_row.pack(side="right", anchor="center")
+        self._header_actions = btn_row
+        top.bind("<Configure>", lambda _e: self._queue_studio_update_place())
+        btn_row.bind("<Configure>", lambda _e: self._queue_studio_update_place())
+        self.bind("<Configure>", self._on_main_configure, add="+")
 
         title_col = tk.Frame(top, bg=BG)
         title_col.pack(side="left", fill="x", expand=True)
+        self._title_col = title_col
 
         title_row = tk.Frame(title_col, bg=BG)
         title_row.pack(anchor="w")
+        self._title_row = title_row
 
         tk.Label(
             title_row, text="VISE Mod Studio", bg=BG, fg=FG,
             font=("Segoe UI Semibold", 17), anchor="w"
         ).pack(side="left")
 
-        tk.Label(
+        self.app_version_label = tk.Label(
             title_row, text=f"v{APP_VERSION}", bg=BG, fg=MUTED,
             font=("Consolas", 9, "bold"), padx=6, pady=2
-        ).pack(side="left", padx=(4, 0), pady=(4, 0))
+        )
+        self.app_version_label.pack(side="left", padx=(4, 0), pady=(4, 0))
+
+        self.studio_update_label = tk.Button(
+            self, text="", bg=CARD, fg=AMBER, activebackground=CAP, activeforeground=FG,
+            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+            font=("Consolas", 9, "bold"), padx=7, pady=2,
+            command=self.prompt_studio_update
+        )
+        self._studio_update_row = tk.Frame(self, bg=BG)
 
         self.version_label = tk.Button(
             title_row, text="", bg=CARD, fg=CYAN, activebackground=CAP, activeforeground=FG,
@@ -3465,35 +4264,22 @@ class ModManagerApp(tk.Tk):
             padx=12, pady=6, cursor="hand2", command=self.launch_runner
         ).pack(side="right", fill="y", padx=(8, 0))
 
+        self.update_check_btn = tk.Button(
+            btn_row, text="Check Updates", bg=CAP, fg=FG, activebackground=EDGE,
+            relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9),
+            padx=10, pady=6, cursor="hand2", command=self.check_mod_updates
+        )
+        self.update_check_btn.pack(side="right", fill="y", padx=(8, 0))
+        _bind_tooltip(
+            self.update_check_btn,
+            "Checks each saved GitHub mod page once. Large mod lists can take a little while.",
+        )
+
         tk.Button(
             btn_row, text="Keybinds", bg=CAP, fg=FG, activebackground=EDGE,
             relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9),
             padx=10, pady=6, cursor="hand2", command=lambda: ControlsMapDialog(self)
         ).pack(side="right", fill="y", padx=(8, 0))
-
-        backups_btn = tk.Menubutton(
-            btn_row, text="Backups ▾", bg=CAP, fg=FG, activebackground=EDGE, activeforeground=FG,
-            relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9),
-            padx=10, pady=6, cursor="hand2"
-        )
-        self.backups_menu = tk.Menu(
-            backups_btn, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT, activeforeground="#0b1020",
-            disabledforeground=MUTED, postcommand=self._rebuild_backups_menu,
-        )
-        backups_btn.configure(menu=self.backups_menu)
-        backups_btn.pack(side="right", fill="y", padx=(8, 0))
-
-        profiles_btn = tk.Menubutton(
-            btn_row, text="Profiles ▾", bg=CAP, fg=FG, activebackground=EDGE, activeforeground=FG,
-            relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9),
-            padx=10, pady=6, cursor="hand2"
-        )
-        self.profiles_menu = tk.Menu(
-            profiles_btn, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT, activeforeground="#0b1020",
-            disabledforeground=MUTED, postcommand=self._rebuild_profiles_menu,
-        )
-        profiles_btn.configure(menu=self.profiles_menu)
-        profiles_btn.pack(side="right", fill="y", padx=(8, 0))
 
         tk.Button(
             btn_row, text="Migrate Mods…", bg=CAP, fg=FG, activebackground=EDGE,
@@ -3502,8 +4288,12 @@ class ModManagerApp(tk.Tk):
         ).pack(side="right", fill="y")
 
         # Filter + Search bar
-        bar = tk.Frame(self, bg=BG)
-        bar.pack(fill="x", padx=18, pady=(2, 10))
+        filter_wrap = tk.Frame(self, bg=BG)
+        filter_wrap.pack(fill="x", padx=18, pady=(2, 10))
+        self._filter_bar = filter_wrap
+        bar = tk.Frame(filter_wrap, bg=BG)
+        bar.pack(fill="x")
+        self._filter_chip_row = bar
 
         self.filter_btns: dict[str, tk.Button] = {}
         for label in ("All", "Plugins (.asi)", "Native (.dll)", "Scripts (.luau)", "Misplaced", "Disabled"):
@@ -3522,8 +4312,13 @@ class ModManagerApp(tk.Tk):
         )
         self.hide_core_btn.pack(side="left", padx=(4, 6))
 
+        tools = tk.Frame(filter_wrap, bg=BG)
+        self._filter_tools = tools
+        self._filter_tools_beside = True
+        self._header_stacked = False
+
         export_btn = tk.Menubutton(
-            bar, text="Export ▾", bg=CAP, fg=FG, activebackground=EDGE, activeforeground=FG,
+            tools, text="Export ▾", bg=CAP, fg=FG, activebackground=EDGE, activeforeground=FG,
             relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9),
             padx=10, pady=4, cursor="hand2"
         )
@@ -3536,19 +4331,21 @@ class ModManagerApp(tk.Tk):
         export_btn.pack(side="right", padx=(6, 0))
 
         tk.Button(
-            bar, text="Refresh", bg=CAP, fg=FG, activebackground=EDGE,
+            tools, text="Refresh", bg=CAP, fg=FG, activebackground=EDGE,
             relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9),
             padx=10, pady=4, cursor="hand2", command=self.refresh
         ).pack(side="right", padx=(8, 0))
 
-        search_wrap = tk.Frame(bar, bg=PANEL, highlightthickness=1, highlightbackground=EDGE)
+        search_wrap = tk.Frame(tools, bg=PANEL, highlightthickness=1, highlightbackground=EDGE)
         search_wrap.pack(side="right")
+        self._search_wrap = search_wrap
         tk.Label(search_wrap, text="Search:", bg=PANEL, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(8, 4))
         self.search_entry = tk.Entry(
             search_wrap, textvariable=self.search_var, width=20,
             bg=PANEL, fg=FG, insertbackground=FG, relief="flat", font=("Segoe UI", 9)
         )
         self.search_entry.pack(side="left", padx=(0, 8), ipady=4)
+        tools.pack(in_=bar, side="right")
 
         # Mod list (extended multi-select)
         list_frame = tk.Frame(self, bg=PANEL, highlightthickness=1, highlightbackground=EDGE)
@@ -3574,7 +4371,7 @@ class ModManagerApp(tk.Tk):
         self.tree.tag_configure("core", foreground=CYAN)
         self.tree.tag_configure("misplaced", foreground=RED, background="#2c1a1d")
         self.tree.tag_configure("duplicate", foreground=AMBER, background="#332614")
-
+        self.tree.tag_configure("update", foreground=AMBER)
         self._page_btns: dict[str, tk.Button] = {}
         sb = ttk.Scrollbar(list_frame, orient="vertical", command=self._on_tree_yview)
         self.tree.configure(yscrollcommand=lambda lo, hi: (sb.set(lo, hi), self.after_idle(self._sync_page_buttons)))
@@ -3595,8 +4392,11 @@ class ModManagerApp(tk.Tk):
         self.detail_label.pack(fill="x", padx=18, pady=(0, 8))
 
         # Action bar
-        actions = tk.Frame(self, bg=BG)
-        actions.pack(fill="x", padx=18, pady=(0, 14))
+        footer = tk.Frame(self, bg=BG)
+        footer.pack(fill="x", padx=18, pady=(0, 14))
+        self._footer = footer
+        actions = tk.Frame(footer, bg=BG)
+        actions.pack(fill="x")
 
         self.toggle_btn = tk.Button(
             actions, text="Disable Selected", bg=AMBER, fg="#1a1200",
@@ -3624,14 +4424,45 @@ class ModManagerApp(tk.Tk):
             padx=12, pady=7, cursor="hand2", command=self.open_folder
         ).pack(side="left", padx=(0, 12))
 
-        tk.Checkbutton(
+        self.trash_check = tk.Checkbutton(
             actions, text="Backup Trash (reversible)",
             variable=self.use_trash_var, bg=BG, fg=MUTED, selectcolor=PANEL,
             activebackground=BG, activeforeground=FG, font=("Segoe UI", 9)
-        ).pack(side="left")
+        )
+        self.trash_check.pack(side="left")
 
-        status_col = tk.Frame(actions, bg=BG)
-        status_col.pack(side="right")
+        status_col = tk.Frame(footer, bg=BG)
+        status_col.pack(in_=actions, side="right")
+        self._actions_bar = actions
+        self._status_col = status_col
+        self._status_beside = True
+
+        library_row = tk.Frame(status_col, bg=BG)
+        library_row.pack(anchor="e", pady=(0, 4))
+
+        self.profiles_btn = tk.Menubutton(
+            library_row, text="Profiles ▾", bg=CAP, fg=FG, activebackground=EDGE, activeforeground=FG,
+            relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9),
+            padx=10, pady=4, cursor="hand2"
+        )
+        self.profiles_menu = tk.Menu(
+            self.profiles_btn, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT, activeforeground="#0b1020",
+            disabledforeground=MUTED, postcommand=self._rebuild_profiles_menu,
+        )
+        self.profiles_btn.pack(side="left", padx=(0, 6))
+        self.profiles_btn.bind("<Button-1>", lambda _e: self._popup_footer_menu(self.profiles_btn, self.profiles_menu))
+
+        self.backups_btn = tk.Menubutton(
+            library_row, text="Backups ▾", bg=CAP, fg=FG, activebackground=EDGE, activeforeground=FG,
+            relief="flat", bd=0, highlightthickness=0, font=("Segoe UI", 9),
+            padx=10, pady=4, cursor="hand2"
+        )
+        self.backups_menu = tk.Menu(
+            self.backups_btn, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT, activeforeground="#0b1020",
+            disabledforeground=MUTED, postcommand=self._rebuild_backups_menu,
+        )
+        self.backups_btn.pack(side="left")
+        self.backups_btn.bind("<Button-1>", lambda _e: self._popup_footer_menu(self.backups_btn, self.backups_menu))
 
         self.health_btn = tk.Button(
             status_col, text="Health Check", bg=CAP, fg=FG, activebackground=EDGE,
@@ -3646,6 +4477,125 @@ class ModManagerApp(tk.Tk):
         self._refresh_runner_ui()
         self._refresh_version_badge()
         self._refresh_filter_styles()
+        self._relayout_main()
+        self.update_idletasks()
+        self._sync_minsize()
+
+    def _on_main_configure(self, event):
+        if event.widget is not self:
+            self._queue_studio_update_place()
+            return
+        size = (event.width, event.height)
+        if size != getattr(self, "_last_layout_size", None):
+            self._last_layout_size = size
+            self._relayout_main()
+        self._queue_studio_update_place()
+
+    def _popup_footer_menu(self, button, menu):
+        if menu is self.profiles_menu:
+            self._rebuild_profiles_menu()
+        else:
+            self._rebuild_backups_menu()
+        menu.update_idletasks()
+        menu_h = menu.winfo_reqheight()
+        x = button.winfo_rootx()
+        y = button.winfo_rooty() - menu_h
+        if y < 0:
+            y = button.winfo_rooty() + button.winfo_height()
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _relayout_main(self):
+        if getattr(self, "_relayout_busy", False) or not self.winfo_exists():
+            return
+        if getattr(self, "_header_actions", None) is None or getattr(self, "_filter_tools", None) is None:
+            return
+        self._relayout_busy = True
+        try:
+            self.update_idletasks()
+            self._layout_header()
+            self._layout_filters()
+            self._layout_actions()
+            self.update_idletasks()
+            self._sync_minsize()
+        finally:
+            self._relayout_busy = False
+
+    def _sync_minsize(self):
+        if not self.winfo_exists():
+            return
+        # Keep the footer and wrapped rows fully on screen at the smallest allowed size.
+        needed = 560
+        update_row = getattr(self, "_studio_update_row", None)
+        update_visible = update_row is not None and bool(update_row.winfo_ismapped())
+        if self._header_stacked or not self._filter_tools_beside or not self._status_beside or update_visible:
+            needed = max(needed, self.winfo_reqheight())
+        current = self.minsize()
+        if current[1] != needed:
+            self.minsize(960, needed)
+
+    def _layout_header(self):
+        header = self._header_bar
+        actions = self._header_actions
+        title_need = self._title_row.winfo_reqwidth()
+        actions_need = actions.winfo_reqwidth()
+        stack = header.winfo_width() > 1 and title_need + actions_need + 16 > header.winfo_width()
+        if stack == self._header_stacked:
+            return
+        self._header_stacked = stack
+        self._title_col.pack_forget()
+        actions.pack_forget()
+        if stack:
+            self._title_col.pack(fill="x")
+            actions.pack(anchor="e", pady=(6, 0))
+        else:
+            actions.pack(side="right", anchor="center")
+            self._title_col.pack(side="left", fill="x", expand=True)
+
+    def _layout_filters(self):
+        wrap = self._filter_bar
+        chips = self._filter_chip_row
+        tools = self._filter_tools
+        chip_need = 0
+        for child in chips.winfo_children():
+            if child is tools:
+                continue
+            chip_need += child.winfo_reqwidth() + 6
+        beside = chip_need + tools.winfo_reqwidth() + 12 <= wrap.winfo_width()
+        if beside == self._filter_tools_beside and tools.winfo_ismapped():
+            return
+        self._filter_tools_beside = beside
+        tools.pack_forget()
+        if beside:
+            tools.pack(in_=chips, side="right")
+            self._search_wrap.pack_forget()
+            self._search_wrap.pack(side="right")
+            self.search_entry.pack_configure(fill="none", expand=False)
+        else:
+            tools.pack(fill="x", pady=(6, 0))
+            self._search_wrap.pack_forget()
+            self._search_wrap.pack(side="left", fill="x", expand=True)
+            self.search_entry.pack_configure(fill="x", expand=True)
+
+    def _layout_actions(self):
+        bar = self._actions_bar
+        status = self._status_col
+        footer = self._footer
+        left_need = 0
+        for child in bar.winfo_children():
+            left_need += child.winfo_reqwidth() + 8
+        beside = left_need + status.winfo_reqwidth() + 12 <= footer.winfo_width()
+        if beside == self._status_beside and status.winfo_ismapped():
+            return
+        self._status_beside = beside
+        status.pack_forget()
+        if beside:
+            status.pack(in_=bar, side="right")
+        else:
+            status.pack(in_=footer, anchor="e", pady=(6, 0))
 
     def runner_label(self, slot: str | None = None) -> str:
         """Display name for a runner slot ('lmb' or 'vodka'), based on what is in its folder."""
@@ -3688,6 +4638,235 @@ class ModManagerApp(tk.Tk):
         self._refresh_runner_ui()
         self.refresh()
 
+    def _schedule_studio_update_check(self):
+        if not self.winfo_exists():
+            return
+        if self.grab_current() is not None:
+            self.after(500, self._schedule_studio_update_check)
+            return
+        threading.Thread(target=self._studio_update_worker, daemon=True).start()
+
+    def _studio_update_worker(self):
+        try:
+            result = fetch_latest_studio_release()
+        except Exception:
+            result = {"ok": False, "reason": "Could not check for a VISE Mod Studio update"}
+        try:
+            self.after(0, lambda: self._on_studio_update_check(result))
+        except tk.TclError:
+            pass
+
+    def _on_studio_update_check(self, result: dict):
+        if not self.winfo_exists() or not result.get("ok") or not result.get("newer"):
+            return
+        self.studio_release = result
+        latest = normalize_version(str(result.get("version") or ""))
+        self.studio_update_label.configure(text=f"Update Available for VISE Mod Studio {latest}")
+        self._place_studio_update_button()
+        self._queue_studio_update_place()
+        _bind_tooltip(self.studio_update_label, f"VISE Mod Studio {latest} is available. Click to install it.")
+        self.prompt_studio_update()
+
+    def _queue_studio_update_place(self):
+        if not self.winfo_exists() or getattr(self, "_studio_update_place_job", None):
+            return
+        self._studio_update_place_job = self.after_idle(self._run_studio_update_place)
+
+    def _run_studio_update_place(self):
+        self._studio_update_place_job = None
+        self._place_studio_update_button()
+
+    def _place_studio_update_button(self):
+        if getattr(self, "_placing_studio_update", False):
+            return
+        btn = getattr(self, "studio_update_label", None)
+        if btn is None or not self.winfo_exists() or getattr(self, "_filter_bar", None) is None:
+            return
+        text = str(btn.cget("text") or "").strip()
+        if not text:
+            btn.place_forget()
+            if getattr(self, "_studio_update_row", None) is not None:
+                self._studio_update_row.pack_forget()
+            return
+        self._placing_studio_update = True
+        try:
+            self.update_idletasks()
+            header = self._header_bar
+            actions = self._header_actions
+            btn_w = btn.winfo_reqwidth()
+            header_w = header.winfo_width()
+            left_edge = 0
+            for widget in (self.app_version_label, self.version_label, self.vise_version_btn):
+                if widget.winfo_ismapped():
+                    left_edge = max(left_edge, widget.winfo_rootx() + widget.winfo_width() - header.winfo_rootx())
+            right_edge = actions.winfo_rootx() - header.winfo_rootx()
+            gap_left = left_edge + 16
+            gap_right = right_edge - 16
+            center = header_w / 2
+            half = btn_w / 2
+            fits = header_w > 1 and (center - half) >= gap_left and (center + half) <= gap_right
+            if fits:
+                btn.place_forget()
+                if self._studio_update_row.winfo_ismapped():
+                    self._studio_update_row.pack_forget()
+                    self.update_idletasks()
+                x = header.winfo_rootx() - self.winfo_rootx() + center
+                y = header.winfo_rooty() - self.winfo_rooty() + header.winfo_height() / 2
+                btn.place(x=x, y=y, anchor="center")
+                btn.lift()
+                return
+            btn.place_forget()
+            self._studio_update_row.pack_propagate(False)
+            self._studio_update_row.configure(height=max(btn.winfo_reqheight() + 4, 28))
+            if not self._studio_update_row.winfo_ismapped():
+                self._studio_update_row.pack(fill="x", padx=18, pady=(0, 6), before=self._filter_bar)
+            self.update_idletasks()
+            btn.place(in_=self._studio_update_row, relx=0.5, rely=0.5, anchor="center")
+            btn.lift()
+        finally:
+            self._placing_studio_update = False
+            self._sync_minsize()
+
+    def prompt_studio_update(self):
+        release = self.studio_release or {}
+        if not release.get("newer") or self._studio_update_running:
+            return
+        latest = normalize_version(str(release.get("version") or ""))
+        if not getattr(sys, "frozen", False):
+            if messagebox.askyesno(
+                "VISE Mod Studio Update",
+                f"VISE Mod Studio {latest} is available.\nYou have v{APP_VERSION}.\n\nOpen the release page?",
+                parent=self,
+            ):
+                webbrowser.open(str(release.get("page_url") or f"https://github.com/{STUDIO_REPO}/releases/latest"))
+            return
+        if not messagebox.askyesno(
+            "VISE Mod Studio Update",
+            f"VISE Mod Studio {latest} is available.\nYou have v{APP_VERSION}.\n\nDownload and install it now? The app will close and reopen.",
+            parent=self,
+        ):
+            return
+        self._studio_update_running = True
+        self.studio_update_label.configure(text=f"Downloading {latest}…")
+        self._place_studio_update_button()
+        threading.Thread(target=self._studio_install_worker, args=(release,), daemon=True).start()
+
+    def _studio_install_worker(self, release: dict):
+        def progress(done: int, total: int):
+            if total <= 0:
+                return
+            pct = min(100, int(done * 100 / total))
+            try:
+                self.after(0, lambda: (self.studio_update_label.configure(text=f"Downloading {pct}%"), self._place_studio_update_button()))
+            except tk.TclError:
+                pass
+
+        try:
+            staged = stage_studio_update(release, progress=progress)
+            error = ""
+        except Exception as exc:
+            staged = None
+            error = str(exc) or "The update could not be downloaded."
+        try:
+            self.after(0, lambda: self._finish_studio_update(staged, error))
+        except tk.TclError:
+            pass
+
+    def _finish_studio_update(self, staged: Path | None, error: str):
+        self._studio_update_running = False
+        if not self.winfo_exists():
+            return
+        latest = normalize_version(str((self.studio_release or {}).get("version") or ""))
+        if error or staged is None:
+            self.studio_update_label.configure(text=f"Update Available for VISE Mod Studio {latest}")
+            self._place_studio_update_button()
+            messagebox.showerror("VISE Mod Studio Update", error or "The update could not be installed.", parent=self)
+            return
+        try:
+            launch_studio_update_helper(staged)
+        except Exception as exc:
+            self.studio_update_label.configure(text=f"Update Available for VISE Mod Studio {latest}")
+            self._place_studio_update_button()
+            messagebox.showerror("VISE Mod Studio Update", str(exc), parent=self)
+            return
+        self._on_close()
+
+    def check_mod_updates(self):
+        if getattr(self, "_update_check_running", False):
+            return
+        self.refresh(check_misplaced=False)
+        self._update_check_running = True
+        self.update_check_btn.configure(text="Checking…", state="disabled")
+        mods = [dict(m) for m in self.all_mods]
+        threading.Thread(target=self._mod_update_worker, args=(mods,), daemon=True).start()
+
+    def _mod_update_worker(self, mods: list[dict]):
+        try:
+            result = check_installed_mod_updates(mods)
+        except Exception:
+            result = {"updates": [], "unchecked": [], "current": 0, "checked": 0, "error": True}
+        try:
+            self.after(0, lambda: self._on_mod_update_check(result))
+        except tk.TclError:
+            pass
+
+    def _on_mod_update_check(self, result: dict):
+        self._update_check_running = False
+        if not self.winfo_exists():
+            return
+        self.update_check_btn.configure(text="Check Updates", state="normal")
+        if result.get("error"):
+            messagebox.showerror("Mod Updates", "The update check could not finish.", parent=self)
+            return
+        self._store_available_updates(result)
+        self.apply_filter()
+        ModUpdatesDialog(self, result)
+
+    def _store_available_updates(self, result: dict):
+        marks: dict[str, dict] = {}
+        for item in result.get("updates") or []:
+            url = str(item.get("url") or item.get("page_url") or "").strip().lower()
+            if not url:
+                continue
+            marks[url] = {
+                "latest": str(item.get("latest") or "").strip(),
+                "files": [str(name).lower() for name in item.get("files") or []],
+            }
+        self.available_updates = marks
+        self._refresh_update_notice()
+
+    def _latest_update_for(self, mod: dict) -> str:
+        url = str(mod.get("url") or "").strip().lower()
+        mark = self.available_updates.get(url) if url else None
+        if not mark:
+            name = str(mod.get("name") or "").lower()
+            for item in self.available_updates.values():
+                if name and name in item.get("files", []):
+                    mark = item
+                    break
+        if not mark:
+            return ""
+        latest = str(mark.get("latest") or "")
+        installed = str(mod.get("version") or "")
+        if url:
+            installed = _highest_version([
+                str(item.get("version") or "")
+                for item in self.all_mods
+                if str(item.get("url") or "").strip().lower() == url
+            ]) or installed
+        installed_key = mod_version_key(installed)
+        latest_key = mod_version_key(latest)
+        if installed_key and latest_key and latest_key > installed_key:
+            return latest
+        return ""
+
+    def _refresh_update_notice(self):
+        if getattr(self, "_update_check_running", False):
+            return
+        self.update_check_btn.configure(
+            text="Check Updates", bg=CAP, fg=FG, activebackground=EDGE, activeforeground=FG, state="normal"
+        )
+
     def _refresh_version_badge(self):
         ver = read_lmb_version(self.lmb_dir)
         if ver:
@@ -3701,6 +4880,8 @@ class ModManagerApp(tk.Tk):
             self.vise_version_btn.pack(side="left", padx=(6, 0), pady=(3, 0))
         else:
             self.vise_version_btn.pack_forget()
+        self._relayout_main()
+        self._place_studio_update_button()
 
     def _refresh_health_badge(self):
         checks = run_health_checks(self.lmb_dir, self.all_mods, self.misplaced, self.duplicates)
@@ -3712,6 +4893,7 @@ class ModManagerApp(tk.Tk):
             self.health_btn.configure(text=f"Health ({warns} warn)", bg="#382c18", fg=AMBER)
         else:
             self.health_btn.configure(text="Health OK", bg="#1b3026", fg=GREEN)
+        self._relayout_main()
 
     def _refresh_filter_styles(self):
         cur = self.filter_var.get()
@@ -3856,7 +5038,7 @@ class ModManagerApp(tk.Tk):
             "main": existing,
             "companions": comps,
         }
-        ver, _ = detect_mod_version(m, vise_ver, cache)
+        ver, _ = detect_mod_version(m, vise_ver, cache, versions_cache_mtime_ns(self.lmb_dir))
         return existing, ver
 
     def _detect_incoming_version(self, fname: str, raw_bytes: bytes | None, zip_ver: str = "") -> str:
@@ -3893,14 +5075,17 @@ class ModManagerApp(tk.Tk):
         key = mod_name.lower()
         existing = cache.get(key) if isinstance(cache.get(key), dict) else {}
         entry = dict(existing)
-        # Never overwrite a user's manual version override unless this is also manual
-        if version and (existing.get("source") != "manual" or source == "manual"):
+        installed = find_installed_mod_path(self.lmb_dir, mod_name)
+        # Installing a file records the version of that install, including over an older manual value.
+        if version:
             entry["version"] = normalize_version(version)
             entry["source"] = source
         if display_name:
             entry["display_name"] = display_name.strip()
         if url:
             entry["url"] = url.strip()
+        if installed:
+            stamp_cache_entry(entry, installed)
         cache[key] = entry
         save_mod_versions_cache(self.lmb_dir, cache)
 
@@ -4430,7 +5615,8 @@ class ModManagerApp(tk.Tk):
                 continue
             if f == "Scripts (.luau)" and (is_mis or m["kind"] != "Script (.luau)"):
                 continue
-            if q and q not in m["name"].lower() and q not in m.get("display_name", "").lower() and q not in m.get("version", "").lower() and not any(q in c.name.lower() for c in m["companions"]):
+            latest = self._latest_update_for(m)
+            if q and q not in m["name"].lower() and q not in m.get("display_name", "").lower() and q not in m.get("version", "").lower() and q not in latest.lower() and not any(q in c.name.lower() for c in m["companions"]):
                 continue
             items.append(m)
 
@@ -4461,7 +5647,10 @@ class ModManagerApp(tk.Tk):
         self.visible_mods = items
         self.tree.delete(*self.tree.get_children())
         for idx, m in enumerate(items):
+            latest = self._latest_update_for(m)
             ver_txt = m.get("version") or "—"
+            if latest:
+                ver_txt = f"{ver_txt} → {normalize_version(latest)}"
             is_dup = m.get("is_dup", False)
             dname = m.get("display_name", "")
             name_txt = f"{dname}  ({m['name']})" if dname and dname.lower() != m["stem"].lower() else m["name"]
@@ -4469,8 +5658,15 @@ class ModManagerApp(tk.Tk):
                 status_text, page_txt, tag = "Misplaced", m.get("target_hint", "Wrong folder"), "misplaced"
             else:
                 status_text = m["status"] + (" (Dup)" if is_dup else (" (Core)" if m["core"] else ""))
+                if latest:
+                    status_text = "Update"
                 page_txt = ""
-                tag = "duplicate" if is_dup else ("core" if m["core"] else ("enabled" if m["status"] == "Enabled" else "disabled"))
+                if is_dup:
+                    tag = "duplicate"
+                elif latest:
+                    tag = "update"
+                else:
+                    tag = "core" if m["core"] else ("enabled" if m["status"] == "Enabled" else "disabled")
             self.tree.insert("", "end", iid=str(idx), tags=(tag,), values=(
                 status_text, name_txt, m["kind"], ver_txt, m.get("installed_date") or "—", page_txt
             ))
@@ -4488,10 +5684,19 @@ class ModManagerApp(tk.Tk):
             summary_parts.append(f"{dup_count} duplicate")
         if mis_count:
             summary_parts.append(f"{mis_count} misplaced")
+        update_count = len({
+            str(m.get("url") or m.get("name") or "").lower()
+            for m in self.all_mods
+            if self._latest_update_for(m)
+        })
+        if update_count:
+            summary_parts.append("1 update" if update_count == 1 else f"{update_count} updates")
         self.count_label.configure(
             text="  •  ".join(summary_parts),
-            fg=RED if (mis_count or dup_count) else MUTED,
+            fg=RED if (mis_count or dup_count) else (AMBER if update_count else MUTED),
         )
+        self._relayout_main()
+        self._refresh_update_notice()
         self.update_detail()
 
     def _selected_mods(self) -> list[dict]:
@@ -4789,6 +5994,10 @@ class ModManagerApp(tk.Tk):
         e_name = _row("Mod Name (leave blank to use filename):", name_var)
         e_ver = _row("Version (leave blank to clear):", ver_var)
         e_url = _row("Mod Page / URL (optional):", url_var)
+        tk.Label(
+            body, text="GitHub links work best for update checks.",
+            bg=BG, fg=MUTED, font=("Segoe UI", 8), anchor="w",
+        ).pack(fill="x", pady=(0, 4))
 
         def _save(*_args):
             cache = load_mod_versions_cache(self.lmb_dir)
@@ -4806,9 +6015,12 @@ class ModManagerApp(tk.Tk):
                 if v_val != (mod.get("version") or ""):
                     entry["version"] = normalize_version(v_val)
                     entry["source"] = "manual"
+                stamp_cache_entry(entry, mod["main"])
             else:
                 entry.pop("version", None)
                 entry.pop("source", None)
+                entry.pop("file_size", None)
+                entry.pop("file_mtime_ns", None)
 
             u_val = url_var.get().strip()
             if u_val:
@@ -4993,7 +6205,7 @@ class ModManagerApp(tk.Tk):
             "status": (88, 165),
             "name": (200, 560),
             "kind": (92, 150),
-            "version": (80, 150),
+            "version": (80, 190),
             "installed": (104, 132),
             "page": (106, 114),
         }
@@ -5058,32 +6270,37 @@ class ModManagerApp(tk.Tk):
                 continue
             if m.get("misplaced"):
                 continue
+            has_update = bool(self._latest_update_for(m))
             bbox = self.tree.bbox(iid, "page")
-            if not bbox:
-                continue
-            bx, by, bw, bh = bbox
-            if bw < 36 or bh < 14:
-                continue
-            has_url = bool(m.get("url"))
-            btn = tk.Button(
-                self.tree,
-                text="Open Page ↗" if has_url else "Add URL…",
-                command=(lambda url=m["url"]: self._open_mod_url(url)) if has_url else (lambda mod=m: self.edit_mod_info(mod, focus_field="url")),
-                bg=ACCENT if has_url else CARD,
-                fg=FG if has_url else MUTED,
-                activebackground=ACCENT if has_url else PANEL,
-                activeforeground=FG,
-                font=("Segoe UI", 8, "bold" if has_url else "normal"),
-                relief="raised",
-                bd=1,
-                cursor="hand2",
-                padx=6,
-                pady=0,
-            )
-            btn_w = min(max(bw - 8, 40), 90)
-            btn_h = min(max(bh - 8, 14), 18)
-            btn.place(x=bx + (bw - btn_w) // 2, y=by + max((bh - btn_h) // 2, 1), width=btn_w, height=btn_h)
-            self._page_btns[iid] = btn
+            if bbox:
+                bx, by, bw, bh = bbox
+                if bw >= 36 and bh >= 14:
+                    has_url = bool(m.get("url"))
+                    if has_update and has_url:
+                        page_bg, page_fg, page_active = AMBER, "#1a1200", "#ffbc59"
+                    elif has_url:
+                        page_bg, page_fg, page_active = ACCENT, FG, ACCENT
+                    else:
+                        page_bg, page_fg, page_active = CARD, MUTED, PANEL
+                    btn = tk.Button(
+                        self.tree,
+                        text="Open Page ↗" if has_url else "Add URL…",
+                        command=(lambda url=m["url"]: self._open_mod_url(url)) if has_url else (lambda mod=m: self.edit_mod_info(mod, focus_field="url")),
+                        bg=page_bg,
+                        fg=page_fg,
+                        activebackground=page_active,
+                        activeforeground=page_fg if not (has_update and has_url) else "#1a1200",
+                        font=("Segoe UI", 8, "bold" if has_url else "normal"),
+                        relief="raised",
+                        bd=1,
+                        cursor="hand2",
+                        padx=6,
+                        pady=0,
+                    )
+                    btn_w = min(max(bw - 8, 40), 90)
+                    btn_h = min(max(bh - 8, 14), 18)
+                    btn.place(x=bx + (bw - btn_w) // 2, y=by + max((bh - btn_h) // 2, 1), width=btn_w, height=btn_h)
+                    self._page_btns[iid] = btn
 
     def toggle_sort(self, col: str):
         if self.sort_col == col:

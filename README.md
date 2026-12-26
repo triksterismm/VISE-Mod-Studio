@@ -16,9 +16,13 @@ Built as a single Python file using only the standard library (`tkinter`).
 
 - **Mod Profiles (`Profiles ▾`)** — Save which mods are enabled as a named profile (e.g. *Roleplay*, *Racing*, *Vanilla+*) and switch between setups in one click. The active profile is shown in the status bar, and mods installed after a profile was saved are left untouched.
 
-- **Mod Name, Version & Page Detection** — The install dialog auto-extracts a friendly mod name, version, and Mod Page / URL when available (from `vise-bundle.json`, PE `VS_VERSIONINFO` headers, companion update files, `.log` startup lines, `.luau` headers, `.zip`/folder filenames, `manifest.json`, or `README`/`version.txt`) and lets you add an optional **Mod Page / URL**. The **Mod Page** column has an **Open Page ↗** button when a URL is saved (or **Add URL…** when it isn't), and right-clicking a mod — or double-clicking it — opens **Edit Mod Info…** to change the name, version, and page link together.
+- **Mod Name, Version & Page Detection** — The install dialog auto-extracts a friendly mod name, version, and Mod Page / URL when available (from `vise-bundle.json`, PE `VS_VERSIONINFO` headers, companion update files, `.log` startup lines, `.luau` headers, `.zip`/folder filenames, `manifest.json`, or `README`/`version.txt`) and lets you add an optional **Mod Page / URL**. GitHub links work best for update checks. The **Mod Page** column has an **Open Page ↗** button when a URL is saved (or **Add URL…** when it isn't), and right-clicking a mod — or double-clicking it — opens **Edit Mod Info…** to change the name, version, and page link together.
 
-- **Smart Mod Installer (`Install Mod…` or drag & drop)** — Drag `.zip`, `.asi`, `.dll`, `.luau` files, or unzipped mod folders onto the window (or use `Install Mod…`) to auto-sort them. Mixed bundles route `.asi` → `plugins/`, `.dll` → `mods/`, and `.luau` → `scripts/` on both LMB and VODKA, with same-stem companions following their binary. Updating an installed mod shows an **Old → New** diff with one-click **`Snapshot & Install`** / **Install Anyway**, protects core VISE DLLs/plugins, skips loose `README`/`LICENSE` files, and saves install manifests for clean cross-folder uninstalls.
+- **Mod Update Checks (`Check Updates`)** — Checks saved GitHub mod pages, and GTAHub Git pages, for a newer release. Mods with an update are marked **Update** in amber, with the installed and latest versions shown together, and the update count appears at the bottom of the window. Mods are grouped by page so the same link is checked once. If a site is limiting checks, already-checked mods stay listed and you can try again later.
+
+- **VISE Mod Studio Updates** — On startup, the packaged app checks for a newer VISE Mod Studio release. If one is available, an orange **Update Available for VISE Mod Studio** button appears. Yes downloads the release, verifies it, installs it, and reopens the app. Your `config.json` is kept.
+
+- **Smart Mod Installer (`Install Mod…` or drag & drop)** — Drag `.zip`, `.asi`, `.dll`, `.luau` files, or unzipped mod folders onto the window (or use `Install Mod…`) to auto-sort them. Mixed bundles route `.asi` → `plugins/`, `.dll` → `mods/`, and `.luau` → `scripts/` on both LMB and VODKA, with same-stem companions following their binary. Updating an installed mod shows an **Old → New** diff with one-click **`Snapshot & Install`** / **Install Anyway**, protects core VISE DLLs/plugins, skips loose `README`/`LICENSE` files and other read-me `.txt` notes, and saves install manifests for clean cross-folder uninstalls.
 
 - **Hide Core & Installed Date** — The **Hide Core** toggle hides core VISE plugins so they can't be uninstalled by accident, and the mod list shows sortable **Installed** dates (`MM-DD-YYYY`) instead of file size.
 
@@ -38,7 +42,11 @@ Built as a single Python file using only the standard library (`tkinter`).
 
 | Main Window |
 | :---: |
-| <img width="1296" alt="VISE Mod Studio Main Window" src="assets/VMS-Main-v103.png" /> |
+| <img width="1296" alt="VISE Mod Studio Main Window" src="assets/VMS-Main-v105.png" /> |
+
+| Mod Updates |
+| :---: |
+| <img width="760" alt="VISE Mod Studio Mod Updates" src="assets/VMS-Mod-Updates.png" /> |
 
 | Install & Update Dialog |
 | :---: |
@@ -59,9 +67,9 @@ Built as a single Python file using only the standard library (`tkinter`).
 
 ## Quick Start
 
-1. Download **`VISE-Mod-Studio-v1.0.4-win64.zip`** from the [latest release](https://github.com/triksterismm/VISE-Mod-Studio/releases/latest) and extract the **entire** folder anywhere you like.
+1. Download **`VISE-Mod-Studio-v1.0.5-win64.zip`** from the [latest release](https://github.com/triksterismm/VISE-Mod-Studio/releases/latest) and extract the **entire** folder anywhere you like.
 2. Run **`VISE Mod Studio.exe`** — **keep the `_internal` folder in the same folder as `VISE Mod Studio.exe`** (the app needs `_internal` next to the `.exe` to run; create a shortcut if you want it on your Desktop).
-   - *Or run from source:* download **`VISE-Mod-Studio-v1.0.4-source.zip`** and double-click **`vise_mod_studio.pyw`** (Python 3.10+, standard library only).
+   - *Or run from source:* download **`VISE-Mod-Studio-v1.0.5-source.zip`** and double-click **`vise_mod_studio.pyw`** (Python 3.10+, standard library only).
 3. Follow the **First-Time Setup** window to select your LMB or VODKA folder.
 
 > Close the game before enabling, disabling, uninstalling, or restoring mod files — VISE Mod Studio will warn you if it detects the game is still running.
@@ -86,7 +94,7 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 - **Authors / Maintainers:** Repository maintainers who commit reviewed changes to `main`.
 - **Reviewers:** All pull requests and changes from external contributors are reviewed by a repository maintainer before merging.
 - **Build & Signing:** Release binaries are intended to be built solely via GitHub Actions from public repository source code (see `.github/workflows/build.yml`).
-- **Privacy:** VISE Mod Studio runs offline locally on the user's machine and does not collect telemetry or transmit personal data. It only opens GitHub release URLs in the user's browser when explicitly clicked.
+- **Privacy:** VISE Mod Studio runs locally and does not collect telemetry or transmit personal data. It checks GitHub for a newer VISE Mod Studio release on startup, and **Check Updates** reads the latest release from saved GitHub or GTAHub mod pages. It does not upload your mod list.
 
 ## License
 

@@ -1,4 +1,4 @@
-VISE Mod Studio (v1.03)
+VISE Mod Studio (v1.0.5)
 ========================
 
 A lightweight, open-source desktop mod manager for VISE (works with
@@ -22,18 +22,28 @@ Features
   profile is shown in the status bar; mods installed after a profile was saved
   are left untouched.
 - Mod Name, Version & Page Detection: The install dialog auto-extracts a
-  friendly mod name and version when available (from vise-bundle.json, PE
-  VS_VERSIONINFO headers, companion update files, .log startup lines, .luau
-  headers, .zip/folder filenames, manifest.json, or README/version.txt) and
-  lets you add an optional Mod Page / URL. Right-click any mod to Open Mod
-  Page, Set Mod Name..., Set Version..., or Set Mod Page / URL... later.
+  friendly mod name, version, and Mod Page / URL when available (from
+  vise-bundle.json, PE VS_VERSIONINFO headers, companion update files, .log
+  startup lines, .luau headers, .zip/folder filenames, manifest.json, or
+  README/version.txt) and lets you add an optional Mod Page / URL. GitHub
+  links work best for update checks. Right-click a mod, or double-click it,
+  to edit its name, version, and page link.
+- Mod Update Checks (Check Updates): Checks saved GitHub mod pages, and
+  GTAHub Git pages, for a newer release. Mods with an update are marked
+  Update in amber, and the update count appears at the bottom of the window.
+  Mods are grouped by page so the same link is checked once.
+- VISE Mod Studio Updates: On startup, the packaged app checks for a newer
+  VISE Mod Studio release. If one is available, an orange Update Available
+  for VISE Mod Studio button appears. Yes downloads the release, verifies
+  it, installs it, and reopens the app. config.json is kept.
 - Smart Mod Installer (Install Mod... or drag & drop): Drag .zip, .asi, .dll,
   .luau files, or unzipped mod folders onto the window (or use Install
   Mod...) to auto-sort them. Mixed bundles route .asi to plugins/, .dll to
   mods/, and .luau to scripts/ on both LMB and VODKA, with same-stem
   companions following their binary. Updating an installed mod shows an
   Old -> New diff with one-click "Snapshot & Install" / "Install Anyway",
-  protect core VISE DLLs/plugins, skip loose README/LICENSE files, and save
+  protect core VISE DLLs/plugins, skip loose README/LICENSE files and other
+  read-me .txt notes, and save
   install manifests for clean cross-folder uninstalls.
 - Hide Core & Installed Date: The Hide Core toggle hides core VISE plugins
   so they can't be uninstalled by accident, and the mod list shows sortable
@@ -62,14 +72,14 @@ Features
 Requirements
 ------------
 - Windows 10/11
-- Python 3.10+ (only if running from source; not needed for VISE-Mod-Studio-win64.zip)
+- Python 3.10+ (only if running from source; not needed for VISE-Mod-Studio-v1.0.5-win64.zip)
 
 Quick Start
 -----------
-1. Download "VISE-Mod-Studio-win64.zip" from the latest GitHub release and
-   extract the folder anywhere you like.
-2. Run "VISE Mod Studio.exe".
-   (Or run from source: download "VISE-Mod-Studio-v1.0.3-source.zip" and
+1. Download "VISE-Mod-Studio-v1.0.5-win64.zip" from the latest GitHub release and
+   extract the entire folder anywhere you like.
+2. Run "VISE Mod Studio.exe". Keep the _internal folder next to the .exe.
+   (Or run from source: download "VISE-Mod-Studio-v1.0.5-source.zip" and
    double-click vise_mod_studio.pyw — requires Python 3.10+, stdlib only.)
 3. Follow the First-Time Setup window to select your LMB or VODKA folder.
 
