@@ -6279,7 +6279,7 @@ class ModManagerApp(tk.Tk):
                     if has_update and has_url:
                         page_bg, page_fg, page_active = AMBER, "#1a1200", "#ffbc59"
                     elif has_url:
-                        page_bg, page_fg, page_active = ACCENT, FG, ACCENT
+                        page_bg, page_fg, page_active = ACCENT, "#000000", ACCENT
                     else:
                         page_bg, page_fg, page_active = CARD, MUTED, PANEL
                     btn = tk.Button(
