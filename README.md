@@ -6,37 +6,35 @@
 
 A lightweight, open-source desktop mod manager for **VISE** (works with **Larp More Better / LMB**, **VODKA**, and other VISE-based runners).
 
-Built as a single Python file using only the standard library (`tkinter`).
-
 ## Features
 
-- **Multi-Runner Support & Quick Switcher** — Supports both **LMB** (`bin\plugins`, `bin\mods`, `bin\scripts`) and **VODKA** (flat `plugins`, `mods`, `scripts`) layouts, plus other VISE runners, with one-click switching between two saved folders. Switcher buttons are labeled automatically (`LMB`, `VODKA`, or the folder name), and the header shows a clear runner version badge (e.g. `LMB v0.8.1`, `VODKA v0.9.0-rc.4`) next to the VISE version.
+- **Multi-Runner Support & Quick Switcher** — Works with LMB, VODKA, and other VISE runners, and switches between two saved folders in one click. The header shows the runner and VISE versions.
 
-- **Start Launcher** — Opens the right launcher for whichever runner you're on (`larp-launcher.exe`, `vodka-launcher.exe`, or another runner's launcher), and won't open a second copy if it's already running.
+- **Start Launcher** — Opens the launcher for the current runner, and won’t start a second copy if it is already open.
 
-- **Mod Profiles (`Profiles ▾`)** — Save which mods are enabled as a named profile (e.g. *Roleplay*, *Racing*, *Vanilla+*) and switch between setups in one click. The active profile is shown in the status bar, and mods installed after a profile was saved are left untouched.
+- **Mod Profiles** — Save which mods are enabled as a named profile and switch setups in one click.
 
-- **Mod Name, Version & Page Detection** — The install dialog auto-extracts a friendly mod name, version, and Mod Page / URL when available (from `vise-bundle.json`, PE `VS_VERSIONINFO` headers, companion update files, `.log` startup lines, `.luau` headers, `.zip`/folder filenames, `manifest.json`, or `README`/`version.txt`) and lets you add an optional **Mod Page / URL**. GitHub links work best for update checks. The **Mod Page** column has an **Open Page ↗** button when a URL is saved (or **Add URL…** when it isn't), and right-clicking a mod — or double-clicking it — opens **Edit Mod Info…** to change the name, version, and page link together.
+- **Mod Name, Version & Page** — Install fills in the mod name, version, and page when it can. The list can open a saved page, and **Edit Mod Info…** changes those details later.
 
-- **Mod Update Checks (`Check Updates`)** — Checks saved GitHub mod pages, and GTAHub Git pages, for a newer release. Mods with an update are marked **Update** in amber, with the installed and latest versions shown together, and the update count appears at the bottom of the window. Mods are grouped by page so the same link is checked once. If a site is limiting checks, already-checked mods stay listed and you can try again later.
+- **Check Updates** — Checks saved GitHub and GTAHub mod pages for newer releases. Mods with an update are marked **Update** in amber, and the update count stays at the bottom of the window.
 
-- **VISE Mod Studio Updates** — On startup, the packaged app checks for a newer VISE Mod Studio release. If one is available, an orange **Update Available for VISE Mod Studio** button appears. Yes downloads the release, verifies it, installs it, and reopens the app. Your `config.json` is kept.
+- **VISE Mod Studio Updates** — On startup, the Windows app checks for a newer release. Yes downloads it, installs it, and reopens the app. `config.json` is kept.
 
-- **Smart Mod Installer (`Install Mod…` or drag & drop)** — Drag `.zip`, `.asi`, `.dll`, `.luau` files, or unzipped mod folders onto the window (or use `Install Mod…`) to auto-sort them. Mixed bundles route `.asi` → `plugins/`, `.dll` → `mods/`, and `.luau` → `scripts/` on both LMB and VODKA, with same-stem companions following their binary. Updating an installed mod shows an **Old → New** diff with one-click **`Snapshot & Install`** / **Install Anyway**, protects core VISE DLLs/plugins, skips loose `README`/`LICENSE` files and other read-me `.txt` notes, and saves install manifests for clean cross-folder uninstalls.
+- **Install Mod & Drag and Drop** — Drop `.zip`, `.asi`, `.dll`, `.luau` files, or mod folders onto the window to install them. Updates show an Old → New diff, core files are protected, and read-me notes are skipped.
 
-- **Hide Core & Installed Date** — The **Hide Core** toggle hides core VISE plugins so they can't be uninstalled by accident, and the mod list shows sortable **Installed** dates (`MM-DD-YYYY`) instead of file size.
+- **Hide Core Mods & Installed Date** — **Hide Core Mods** hides core VISE mods so they aren’t uninstalled by accident. The list shows sortable installed dates.
 
-- **Game-Running Guard** — Shows a **Game running** indicator in the header and asks before installing, enabling/disabling, uninstalling, restoring, or migrating while the game is open (prevents locked-file errors and half-installed mods).
+- **Game-Running Guard** — Warns before changing mod files while the game is open.
 
-- **Misplaced- & Duplicate-File Detection** — Highlights `.asi`, `.dll`, and `.luau` files placed in the wrong folder in red (one-click fix), and catches active duplicate mods (versioned names like `Mod-1.3.0.asi` vs `Mod.asi`, copy tags, or identical SHA-256 hashes) with one-click disabling of older copies.
+- **Misplaced & Duplicate Files** — Flags files in the wrong folder and duplicate active mods, with a one-click fix.
 
-- **Backup Trash & Snapshots (`Backups ▾`)** — Reversible uninstalls to `.mod-trash\` (preserving manifests), plus one-click **`Mods + Configs`** or **`Full bin\`** snapshots and rollback. Shows how much space backups use, with a one-click **Empty Trash**.
+- **Backups & Snapshots** — Uninstalls go to Backup Trash, and snapshots can be restored. Shows backup size and includes **Empty Trash**.
 
-- **Two-Way Migration (`Migrate Mods…`)** — Moves mods and user configs between **VODKA** and **LMB** with a **`⇄ Swap`** button, skipping conflicting `vise-mnk.asi`, core files, and newer destination files.
+- **Migrate Mods** — Moves mods and user configs between VODKA and LMB.
 
-- **Health Check, Keybinds & Export** — Checks for common mod conflicts, missing core files, and Kerosene `auto` hotkeys; auto-discovers keybinding files; and exports your mod list (`Export ▾`) as Markdown, plain text, or JSON.
+- **Health Check, Keybinds & Export** — Checks for conflicts and missing core files, finds keybind files, and exports the mod list.
 
-- **Keyboard Shortcuts** — `F5` refresh, `Ctrl+F` search, `Delete` uninstall selected, `Enter` open config, `Esc` close dialogs. Text fields everywhere support right-click **Cut/Copy/Paste/Select All** and `Ctrl+A/C/V/X`.
+- **Keyboard Shortcuts** — `F5` refresh, `Ctrl+F` search, `Delete` uninstall, `Enter` open config, and `Esc` close dialogs. Text fields support right-click cut, copy, and paste.
 
 ## Screenshots
 
