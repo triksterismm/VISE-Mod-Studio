@@ -40,7 +40,7 @@ A lightweight, open-source desktop mod manager for **VISE** (works with **Larp M
 
 | Main Window |
 | :---: |
-| <img width="1296" alt="VISE Mod Studio Main Window" src="assets/VMS-Main-v105.png" /> |
+| <img width="1296" alt="VISE Mod Studio Main Window" src="assets/VMS-Main-Updates.png" /> |
 
 | Mod Updates |
 | :---: |
